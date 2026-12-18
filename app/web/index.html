@@ -75,6 +75,14 @@ pre.log{background:var(--paper);border:1px solid var(--line);border-radius:6px;p
 .empty{padding:40px 0;color:var(--mute)}
 .banner{background:var(--gone);color:#fff;padding:9px 14px;border-radius:6px;margin:16px 0 0;font-size:14px}
 .banner.warn{background:var(--lossy)}
+.prog{background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:16px 0 0;display:grid;gap:7px}
+.prog-top{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:14px}
+.prog-bar{height:8px;border-radius:999px;background:var(--tint);overflow:hidden}
+.prog-fill{height:100%;background:var(--lossless);transition:width .35s ease}
+.prog-sub{font-size:13px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.logpick{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.logpick button{background:var(--paper);border:0;padding:6px 12px;font-size:13px;color:var(--mute)}
+.logpick button[aria-pressed=true]{background:var(--ink);color:var(--bg);font-weight:600}
 #toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:6px;font-size:14px;opacity:0;pointer-events:none;transition:opacity .15s}
 #toast.on{opacity:1}
 [hidden]{display:none!important}
@@ -94,6 +102,11 @@ pre.log{background:var(--paper);border:1px solid var(--line);border-radius:6px;p
     <div class="sync"><span id="lastrun"></span><button class="btn" id="syncbtn" type="button">Sync now</button></div>
   </header>
   <div id="banner" class="banner" role="alert" hidden></div>
+  <div id="prog" class="prog" role="status" aria-live="polite" hidden>
+    <div class="prog-top"><b id="prog-title">Syncing…</b><span id="prog-counts"></span></div>
+    <div class="prog-bar"><div id="prog-fill" class="prog-fill" style="width:0%"></div></div>
+    <div id="prog-sub" class="prog-sub"></div>
+  </div>
   <p class="lede" id="lede" aria-live="polite">Loading your library…</p>
   <div class="strip" id="strip" role="group" aria-label="Every track in the playlist, one square each"></div>
   <div class="chips" id="chips" role="group" aria-label="Show tracks"></div>
@@ -118,7 +131,13 @@ pre.log{background:var(--paper);border:1px solid var(--line);border-radius:6px;p
   </section>
 
   <section id="p-log" class="panel" role="tabpanel" aria-labelledby="t-log" hidden>
-    <div class="actions"><button class="btn ghost" id="logrefresh" type="button">Refresh</button><span class="q" id="logwhen"></span></div>
+    <div class="actions">
+      <div class="logpick" role="group" aria-label="Log source">
+        <button type="button" data-logkind="main" aria-pressed="true">Sync log</button>
+        <button type="button" data-logkind="sockseek" aria-pressed="false">Soulseek live log</button>
+      </div>
+      <button class="btn ghost" id="logrefresh" type="button">Refresh</button><span class="q" id="logwhen"></span>
+    </div>
     <pre class="log" id="log" tabindex="0" aria-label="Recent activity"></pre>
   </section>
 </div>
@@ -131,7 +150,7 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const HDR = {'X-Requested-With': 'musicsync'};
 const LIMIT = 150;
-let S = null, filter = 'all', query = '', openId = null, tab = 'tracks', showAll = false, lastKey = '', timer = null, toastT = null;
+let S = null, filter = 'all', query = '', openId = null, tab = 'tracks', logKind = 'main', showAll = false, lastKey = '', timer = null, toastT = null;
 
 const kind = t => t.status === 'COMPLETE_FLAC' ? 'lossless' : t.status === 'COMPLETE_LOSSY' ? 'lossy' : t.status === 'GAVE_UP' ? 'gone' : 'wait';
 const worth = t => /length_off|suspect_transcode|forced/.test(t.flags || '') || t.art_state === 'none' || t.art_state === 'failed';
@@ -254,6 +273,28 @@ function render() {
   $('#lastrun').textContent = S.running ? 'Syncing now…' : (S.last_run ? 'Last sync ' + S.last_run.slice(0, 16) : 'Not synced yet') + nxt;
   const sb = $('#syncbtn'); sb.disabled = S.running; sb.textContent = S.running ? 'Syncing…' : 'Sync now';
 
+  const pr = S.progress;
+  const pEl = $('#prog');
+  if (S.running && pr) {
+    pEl.hidden = false;
+    const labels = {soulseek: 'Soulseek FLAC batch', spotdl: 'spotdl backup', youtube: 'YouTube recovery',
+                    art: 'Fetching album art', loudness: 'Tagging ReplayGain', lyrics: 'Fetching synced lyrics', starting: 'Starting sync…'};
+    $('#prog-title').textContent = labels[pr.stage] || 'Syncing…';
+    if (pr.stage === 'soulseek' && pr.total) {
+      const done = pr.succeeded + pr.failed;
+      const pct = Math.min(100, Math.round(done / pr.total * 100));
+      $('#prog-counts').textContent = `${pr.succeeded} FLAC · ${pr.failed} missed · ${done} / ${pr.total} (${pct}%)`;
+      $('#prog-fill').style.width = pct + '%';
+      $('#prog-sub').textContent = pr.current ? `${pr.state === 'downloading' ? 'Downloading' : 'Searching'}: ${pr.current}` : 'Waiting for peers…';
+    } else {
+      $('#prog-counts').textContent = 'Running…';
+      $('#prog-fill').style.width = '100%';
+      $('#prog-sub').textContent = pr.stage === 'soulseek' ? 'Starting Soulseek daemon…' : 'Check Activity tab for live details.';
+    }
+  } else {
+    pEl.hidden = true;
+  }
+
   const n = k => T.filter(t => kind(t) === k).length;
   const inLib = n('lossless') + n('lossy');
   if (!T.length) {
@@ -297,10 +338,11 @@ async function load() {
     if (st.soulseek_configured === false) warns.push('Soulseek login (SLSK_USER / SLSK_PASS) is empty in .env — FLAC downloads will skip until you add one and run docker compose up -d.');
     if (warns.length) { $('#banner').hidden = false; $('#banner').className = 'banner warn'; $('#banner').textContent = warns.join(' '); }
     else $('#banner').hidden = true;
-    const key = JSON.stringify([s.tracks, s.running, s.last_run, s.inbox, s.setup]);
+    const key = JSON.stringify([s.tracks, s.running, s.progress, s.last_run, s.inbox, s.setup]);
     S = s;
     if (key !== lastKey) { lastKey = key; render(); }
     if (tab === 'inbox') loadInbox();
+    if (tab === 'log' && s.running) loadLog();
   } catch (e) {
     $('#banner').hidden = false; $('#banner').className = 'banner'; $('#banner').textContent = "Can't reach the music server. Trying again shortly.";
   }
@@ -315,8 +357,10 @@ async function loadInbox() {
 }
 async function loadLog() {
   try {
-    const t = await (await api('/api/log')).text(); const el = $('#log');
-    el.textContent = t || 'No activity yet.'; el.scrollTop = el.scrollHeight; $('#logwhen').textContent = 'Updated ' + new Date().toLocaleTimeString();
+    const t = await (await api(`/api/log?kind=${encodeURIComponent(logKind)}`)).text(); const el = $('#log');
+    el.textContent = t || (logKind === 'sockseek' ? 'No Soulseek batch log yet.' : 'No activity yet.');
+    el.scrollTop = el.scrollHeight;
+    $('#logwhen').textContent = 'Updated ' + new Date().toLocaleTimeString();
   } catch (e) { $('#log').textContent = "Couldn't load the activity log."; }
 }
 function setTab(name) {
@@ -343,6 +387,12 @@ function upload(id, file, force) {
 document.addEventListener('click', async e => {
   const t = e.target;
   const tabBtn = t.closest('[data-tab]'); if (tabBtn) return setTab(tabBtn.dataset.tab);
+  const lk = t.closest('[data-logkind]');
+  if (lk) {
+    logKind = lk.dataset.logkind;
+    for (const b of document.querySelectorAll('[data-logkind]')) b.setAttribute('aria-pressed', String(b.dataset.logkind === logKind));
+    return loadLog();
+  }
   const chip = t.closest('[data-filter]'); if (chip) { filter = chip.dataset.filter; showAll = false; return render(); }
   const cell = t.closest('#strip .cell');
   if (cell) {

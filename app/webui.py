@@ -75,8 +75,82 @@ def start_run(quick: bool) -> str:
     return "started"
 
 
+def _latest_sockseek_log() -> Path | None:
+    logs = CFG.paths.state_dir / "logs"
+    if not logs.exists():
+        return None
+    files = [p for p in logs.glob("sockseek-*.log") if "daemon" not in p.name and p.is_file()]
+    return max(files, key=lambda p: p.stat().st_mtime) if files else None
+
+
+def read_progress(running: bool) -> dict | None:
+    if not running:
+        return None
+    out: dict = {"stage": "starting", "total": 0, "succeeded": 0, "failed": 0, "current": "", "state": "", "log_file": ""}
+    mlog = CFG.paths.state_dir / "musicsync.log"
+    run_start_mtime = 0.0
+    if mlog.exists():
+        try:
+            with open(mlog, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 64_000))
+                tail = f.read().decode("utf-8", "replace")
+            if "=== musicsync run start ===" in tail:
+                tail = tail.rsplit("=== musicsync run start ===", 1)[1]
+            for line in reversed(tail.splitlines()):
+                if "[lyrics]" in line:
+                    out["stage"] = "lyrics"
+                    break
+                if "[loudness]" in line:
+                    out["stage"] = "loudness"
+                    break
+                if "[art]" in line:
+                    out["stage"] = "art"
+                    break
+                if "[youtube]" in line:
+                    out["stage"] = "youtube"
+                    break
+                if "[spotdl]" in line:
+                    out["stage"] = "spotdl"
+                    break
+                if "[soulseek]" in line:
+                    out["stage"] = "soulseek"
+                    m_tot = re.search(r"\[soulseek\]\s+(\d+)\s+tracks\s+->", line)
+                    if m_tot:
+                        out["total"] = int(m_tot.group(1))
+                    break
+            m_log = re.search(r"log:\s*(/[^\s)]+sockseek-[^)\s]+\.log)", tail)
+            if m_log:
+                out["log_file"] = Path(m_log.group(1)).name
+                run_start_mtime = 1.0
+        except OSError:
+            pass
+    sk = (CFG.paths.state_dir / "logs" / out["log_file"]) if out["log_file"] else _latest_sockseek_log()
+    if sk and sk.exists() and (out["stage"] == "soulseek" or run_start_mtime):
+        try:
+            if out["stage"] == "soulseek" and "got " not in tail.split("[soulseek]")[-1]:
+                text = sk.read_text(encoding="utf-8", errors="replace")
+                m_tot = re.search(r"\[cli\]\s+Downloading\s+(\d+)\s+tracks:", text)
+                if m_tot:
+                    out["total"] = int(m_tot.group(1))
+                out["succeeded"] = len(re.findall(r"SongJob:\s+succeeded:", text))
+                out["failed"] = len(re.findall(r"SongJob:\s+failed\b", text))
+                out["log_file"] = sk.name
+                out["updated_at"] = sk.stat().st_mtime
+                for line in reversed(text.splitlines()[-40:]):
+                    m = re.search(r"SongJob:\s+(downloading|searching):\s+([^:]+)", line)
+                    if m:
+                        out["state"] = m.group(1)
+                        out["current"] = m.group(2).strip()[:120]
+                        break
+        except OSError:
+            pass
+    return out
+
+
 def build_state() -> dict:
     db = ro_db()
+    running = is_running()
     cols = ("t.id, t.position, t.title, t.artist, t.album, t.duration_s, t.status, t.slsk_attempts, t.fallback_attempts, "
             "t.upgrade_attempts, t.next_attempt_at, t.last_attempt_at, t.last_reason, t.source, t.codec, t.bitrate_kbps, "
             "t.sample_rate, t.bit_depth, t.duration_delta, t.flags, t.art_state, t.lufs, tl.status AS lyrics_status")
@@ -98,7 +172,8 @@ def build_state() -> dict:
         "next_run": next_run,
         "title": CFG.paths.library.name.replace("_", " "),
         "tracks": tracks,
-        "running": is_running(),
+        "running": running,
+        "progress": read_progress(running),
         "last_run": updated,
         "now": time.time(),
         "limits": {"soulseek": CFG.soulseek.max_attempts, "fallback": CFG.fallback.max_attempts,
@@ -194,9 +269,14 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._send(404, b"no art", "text/plain")
             elif u.path == "/api/log":
-                lf = CFG.paths.state_dir / "musicsync.log"
+                q = parse_qs(u.query)
+                kind = (q.get("kind") or ["main"])[0]
+                if kind == "sockseek":
+                    lf = _latest_sockseek_log()
+                else:
+                    lf = CFG.paths.state_dir / "musicsync.log"
                 text = ""
-                if lf.exists():
+                if lf and lf.exists():
                     with open(lf, "rb") as f:
                         f.seek(0, os.SEEK_END)
                         f.seek(max(0, f.tell() - 120_000))
