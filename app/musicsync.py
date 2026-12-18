@@ -736,7 +736,8 @@ def soulseek_stage(cfg, db, batch: list, now: float) -> bool:
             d_log.close()
     text = logfile.read_text(errors="replace")
     completed = re.search(r"Completed: (\d+) succeeded, (\d+) failed", text)
-    ran_ok = bool(completed) and code in (0, 1)
+    remote_done = bool(re.search(r"Job List:\s*(?:completed|partial|succeeded):", text))
+    ran_ok = (bool(completed) or remote_done) and code in (0, 1)
     if not ran_ok:
         log.error("[soulseek] sockseek did not finish cleanly (exit=%s, timeout=%s) - attempts NOT consumed. See %s", code, timed_out, logfile)
 
@@ -756,10 +757,14 @@ def soulseek_stage(cfg, db, batch: list, now: float) -> bool:
             p, peer_stem = found[idx]
             v = verify_file(p, t, cfg, require_flac=True, peer_stem=peer_stem)
             if v.ok:
-                dest = install(cfg, db, t, p, v, "soulseek", now)
-                got += 1
-                log.info("  OK   FLAC  %s", label)
-                reason = ""
+                try:
+                    install(cfg, db, t, p, v, "soulseek", now)
+                    got += 1
+                    log.info("  OK   FLAC  %s", label)
+                    reason = ""
+                except OSError as e:
+                    reason = f"infra: could not write file ({e})"
+                    log.error("  ERROR      %s  (%s)", label, e)
             else:
                 reason = f"VERIFY_FAILED: {v.reason}"
                 log.info("  REJECT     %s  (%s)", label, v.reason)
