@@ -10,7 +10,24 @@ Keeps a local music library in sync with a Spotify playlist, unattended:
 
 One container does all of it: scheduler, web UI, and tools.
 
-## Quick start
+## Quick start (pre-built image — fast, recommended for OMV / NAS)
+
+GitHub Actions automatically builds and publishes `ghcr.io/satyamchanana/aaluchan-music:latest` on every push to `main`. Use [docker-compose.ghcr.yml](docker-compose.ghcr.yml) (no 25-minute local build!):
+
+```bash
+docker compose -f docker-compose.ghcr.yml up -d
+docker exec -it musicsync python /app/musicsync.py spotify-auth   # one-time Spotify login (auto-chowns to PUID:PGID)
+```
+
+*(Note: on the very first publish, make the GHCR package Public on GitHub under your profile → Packages → `aaluchan-music` → Package settings if pulling without `docker login`.)*
+
+To update later:
+
+```bash
+docker compose -f docker-compose.ghcr.yml pull && docker compose -f docker-compose.ghcr.yml up -d
+```
+
+## Quick start (build locally from source)
 
 ```bash
 cp .env.example .env && chmod 600 .env              # paths, PUID/PGID, passwords

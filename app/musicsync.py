@@ -1471,9 +1471,19 @@ def cmd_spotify_auth(cfg, args) -> int:
     body = urllib.parse.urlencode({"grant_type": "authorization_code", "code": q["code"][0], "redirect_uri": SPOTIFY_REDIRECT}).encode()
     resp = _http_json("https://accounts.spotify.com/api/token",
                       {"Authorization": f"Basic {_basic(cfg)}", "Content-Type": "application/x-www-form-urlencoded"}, body)
-    _write_secret(_token_path(cfg), json.dumps({"access_token": resp["access_token"], "refresh_token": resp["refresh_token"],
-                                                 "expires_at": time.time() + resp.get("expires_in", 3600)}))
-    print(f"saved {_token_path(cfg)} (mode 600). Run `doctor` to confirm.")
+    tok_path = _token_path(cfg)
+    _write_secret(tok_path, json.dumps({"access_token": resp["access_token"], "refresh_token": resp["refresh_token"],
+                                        "expires_at": time.time() + resp.get("expires_in", 3600)}))
+    # Fix ownership when `docker exec -it musicsync ... spotify-auth` runs as root.
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            uid = int(os.environ.get("PUID", "0"))
+            gid = int(os.environ.get("PGID", "0"))
+            if uid > 0:
+                os.chown(tok_path, uid, gid)
+        except (OSError, ValueError):
+            pass
+    print(f"saved {tok_path} (mode 600). Run `doctor` to confirm.")
     return 0
 
 
