@@ -1,0 +1,17 @@
+# Secrets and local configuration (never commit!)
+.env
+config/config.toml
+*.conf
+*token*.json
+
+# Runtime state, databases, logs, and media library
+data/
+music/
+legacy/
+
+# Python / OS artifacts
+**/__pycache__/
+*.py[cod]
+*.log
+.DS_Store
+Thumbs.db

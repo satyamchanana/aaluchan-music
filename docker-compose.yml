@@ -1,0 +1,42 @@
+name: musicsync
+
+services:
+  musicsync:
+    build:
+      context: .
+      args:
+        SOCKSEEK_VERSION: ${SOCKSEEK_VERSION:-3.1.0}
+        SOCKSEEK_SHA256_X64: ${SOCKSEEK_SHA256_X64:-1a44d8b7d3c33497ad7e1cf71c845c16280e22b17ed549dc33658ede66ace264}
+        SPOTDL_VERSION: ${SPOTDL_VERSION:-4.6.0}
+    image: musicsync:latest
+    container_name: musicsync
+    restart: unless-stopped
+    stop_grace_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: ${TZ:-Asia/Kolkata}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-100}
+      UPDATE_YTDLP: "1"
+      # --- anything in config.toml can be set here as MUSICSYNC__SECTION__KEY (secrets belong in .env) ---
+      MUSICSYNC__WEB__PASSWORD: ${WEB_PASSWORD:?set WEB_PASSWORD in .env - the web UI refuses to start without one}
+      MUSICSYNC__SOULSEEK__USERNAME: ${SLSK_USER:-}
+      MUSICSYNC__SOULSEEK__PASSWORD: ${SLSK_PASS:-}
+      MUSICSYNC__SOURCE__CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
+    volumes:
+      - ./config:/config:ro                       # config.toml lives here
+      - ${DATA_DIR:-./data}:/data                  # database, Spotify token, logs, ReplayGain/art state
+      - ${MUSIC_DIR:?set MUSIC_DIR in .env}:/music   # the SAME music root Navidrome reads (needs write access for PUID:PGID)
+      # - /root/fetch_lyrics_pro.py:/app/extras/fetch_lyrics_pro.py:ro   # optional lyrics script; then set paths.lyrics_script
+    ports:
+      - "${WEB_BIND:-127.0.0.1}:8686:8686"
+      - "49998:49998"
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    # Hardening to try once everything works (untested here):
+    # read_only: true
+    # tmpfs: [/tmp]
+    # cap_drop: [ALL]
+    # cap_add: [CHOWN, SETUID, SETGID]

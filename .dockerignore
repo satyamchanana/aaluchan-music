@@ -1,0 +1,8 @@
+.git
+.env
+legacy
+data
+music
+config/config.toml
+**/__pycache__
+*.pyc

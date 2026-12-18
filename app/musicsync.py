@@ -1,0 +1,1544 @@
+#!/usr/bin/env python3
+"""
+musicsync - keep a local music library in sync with a Spotify playlist.
+
+Pipeline (one `run`):
+  1. Read the playlist (Spotify Web API with a refresh token, or an Exportify CSV).
+  2. Reconcile the SQLite state with what is really on disk; adopt files you already have.
+  3. Soulseek pass via `sockseek` - FLAC only, at most N attempts per track, spaced >= min_gap_hours apart.
+  4. spotdl fallback for tracks whose Soulseek attempts are used up (duration/version verified).
+  5. Periodic Soulseek "upgrade" attempts for tracks that only have a lossy fallback copy.
+  6. Failsafe "inbox": drop any file you legitimately own (Bandcamp purchase, CD rip...) into the inbox
+     folder (or upload it in the web UI) and it is matched, verified and filed like everything else.
+  7. Album art (embedded + folder cover) and ReplayGain loudness tags for every track.
+  8. Optional lyrics script, then rebuild the .m3u8 in Spotify order + a missing-tracks report.
+
+Every file is verified (readable, right codec, right duration, not a live/remix/karaoke
+variant, decodes cleanly) in a staging dir BEFORE it is atomically moved into the library.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import fcntl
+import json
+import logging
+import logging.handlers
+import os
+import re
+import secrets
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    import tomli as tomllib  # type: ignore
+
+try:
+    import mutagen
+    from mutagen.flac import FLAC, Picture
+    from mutagen.mp4 import MP4Cover, MP4FreeForm
+except ModuleNotFoundError:
+    sys.exit("missing dependency: apt install python3-mutagen   (or: pip install mutagen)")
+
+log = logging.getLogger("musicsync")
+
+AUDIO_EXTS = {".flac", ".m4a", ".mp3", ".opus", ".ogg", ".aac", ".wav"}
+SPOTIFY_REDIRECT = "http://127.0.0.1:8888/callback"
+
+DEFAULTS = {
+    "paths": {
+        "library": "", "staging": "", "inbox": "", "state_dir": "/var/lib/musicsync", "playlist_file": "",
+        "sockseek": "sockseek", "spotdl": "spotdl", "lyrics_script": "",
+    },
+    "source": {"type": "spotify", "playlist_id": "", "client_id": "", "client_secret": "", "csv_path": ""},
+    "soulseek": {
+        "username": "", "password": "",           # leave empty to use your existing sockseek.conf
+        "max_attempts": 3, "min_gap_hours": 20, "max_tracks_per_run": 300,
+        "length_tol": 3, "run_timeout_minutes": 300,
+        "concurrent_jobs": 2, "concurrent_searches": 1,
+        "search_timeout_ms": 20000,               # 5s default hangs up before peers reply!
+        "use_daemon": True, "daemon_port": 5030,  # persistent connection for the batch
+        "extra_args": ["--remove-ft"],
+    },
+    "fallback": {
+        "enabled": True, "format": "m4a", "audio": ["youtube-music", "youtube"],
+        "max_attempts": 5, "min_gap_hours": 20, "per_track_timeout_s": 300,
+        "client_id": "", "client_secret": "", "extra_args": [],
+    },
+    "youtube": {
+        "enabled": True, "format": "m4a", "max_diff_s": 8.0, "per_track_timeout_s": 300,
+    },
+    "upgrade": {"enabled": True, "every_days": 14, "max_attempts": 6},
+    "verify": {"length_tol": 3, "suspect_delta": 1.5, "deep": True,
+               "transcode_check": "warn", "transcode_drop_db": 35.0},   # transcode_check: off | warn | reject
+    "art": {"enabled": True, "folder_cover": True, "musicbrainz_fallback": True, "timeout_s": 20, "max_tries": 5},
+    "loudness": {"enabled": True, "target_lufs": -18.0, "max_per_run": 400},
+    "lyrics": {"enabled": True, "max_per_run": 40, "throttle_s": 0.5},
+    "web": {"host": "127.0.0.1", "port": 8686, "password": ""},
+    "schedule": {"time": "03:30", "jitter_minutes": 10, "catch_up_hours": 26, "catch_up_delay_s": 60},
+}
+
+# Words that mark a *different recording*. A file is rejected if it contains one of these
+# and the Spotify title/album does not.
+VERSION_WORDS = [
+    "live", "remix", "karaoke", "instrumental", "acoustic", "cover", "tribute", "demo",
+    "slowed", "sped up", "speed up", "nightcore", "8d", "reverb", "mashup", "bootleg",
+    "unplugged", "a cappella", "acapella", "medley", "radio edit", "extended",
+]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tracks (
+  id TEXT PRIMARY KEY,
+  position INTEGER NOT NULL,
+  in_playlist INTEGER NOT NULL DEFAULT 1,
+  title TEXT NOT NULL, artist TEXT NOT NULL, artists TEXT NOT NULL, album TEXT NOT NULL,
+  duration_s REAL NOT NULL,
+  status TEXT NOT NULL DEFAULT 'PENDING',   -- PENDING | COMPLETE_FLAC | COMPLETE_LOSSY | GAVE_UP
+  slsk_attempts INTEGER NOT NULL DEFAULT 0,
+  fallback_attempts INTEGER NOT NULL DEFAULT 0,
+  upgrade_attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at REAL NOT NULL DEFAULT 0,
+  last_attempt_at REAL,
+  last_reason TEXT,
+  file_path TEXT, codec TEXT, source TEXT, verified_at REAL,
+  added_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS track_lyrics (
+  track_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,                     -- VERIFIED | NOT_FOUND | NO_SYNCED | RETRY
+  source TEXT,
+  sync_type TEXT,
+  lyrics_path TEXT,
+  verified INTEGER NOT NULL DEFAULT 0,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  last_attempt_at TEXT,
+  next_attempt_at TEXT,
+  provider_id TEXT,
+  last_error TEXT,
+  updated_at TEXT
+);
+"""
+
+
+NEW_COLUMNS = {
+    "art_url": "TEXT", "art_state": "TEXT", "art_tries": "INTEGER NOT NULL DEFAULT 0",
+    "rg_done": "INTEGER NOT NULL DEFAULT 0", "lufs": "REAL",
+    "bitrate_kbps": "INTEGER", "sample_rate": "INTEGER", "bit_depth": "INTEGER",
+    "duration_delta": "REAL", "flags": "TEXT",
+    "yt_attempted": "INTEGER NOT NULL DEFAULT 0",
+}
+
+
+# --------------------------------------------------------------------------- config
+def _env_overrides(merged: dict) -> None:
+    """MUSICSYNC__SECTION__KEY=value overrides the config file; MUSICSYNC__SECTION__KEY_FILE=/path reads the value
+    from a file (Docker secrets). Lists accept JSON ('["a","b"]') or comma separated text."""
+    for name, raw in os.environ.items():
+        if not name.startswith("MUSICSYNC__"):
+            continue
+        parts = name[len("MUSICSYNC__"):].lower().split("__")
+        if len(parts) != 2:
+            continue
+        sec, key = parts
+        if key.endswith("_file") and key[:-5] in merged.get(sec, {}):
+            key = key[:-5]
+            raw = Path(raw).read_text().strip()
+        if sec not in merged or key not in merged[sec]:
+            print(f"warning: ignoring unknown setting {name}", file=sys.stderr)
+            continue
+        if raw == "" and merged[sec][key] not in ("", None) and not isinstance(merged[sec][key], (list, bool)):
+            continue                                   # an empty env var must not wipe a configured value
+        cur = merged[sec][key]
+        if isinstance(cur, bool):
+            val = raw.strip().lower() in ("1", "true", "yes", "on")
+        elif isinstance(cur, int):
+            val = int(raw)
+        elif isinstance(cur, float):
+            val = float(raw)
+        elif isinstance(cur, list):
+            val = json.loads(raw) if raw.strip().startswith("[") else [x.strip() for x in raw.split(",") if x.strip()]
+        else:
+            val = raw
+        merged[sec][key] = val
+
+
+def load_config(path: str) -> SimpleNamespace:
+    user = {}
+    if Path(path).exists():
+        with open(path, "rb") as f:
+            user = tomllib.load(f)
+    merged = {sec: {**vals, **user.get(sec, {})} for sec, vals in DEFAULTS.items()}
+    _env_overrides(merged)
+    c = SimpleNamespace(**{k: SimpleNamespace(**v) for k, v in merged.items()})
+    if not c.paths.library:
+        sys.exit(f"config: [paths].library is required (config file: {path}, exists: {Path(path).exists()})")
+    c.paths.library = Path(c.paths.library)
+    c.paths.state_dir = Path(c.paths.state_dir)
+    c.paths.staging = Path(c.paths.staging) if c.paths.staging else c.paths.library.parent / ".musicsync-staging"
+    c.paths.inbox = Path(c.paths.inbox) if c.paths.inbox else c.paths.library.parent / "_inbox"
+    c.paths.playlist_file = Path(c.paths.playlist_file) if c.paths.playlist_file else c.paths.library / "Playlist.m3u8"
+    return c
+
+
+def setup_logging(cfg, verbose: bool) -> None:
+    cfg.paths.state_dir.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    root.addHandler(sh)
+    fh = logging.handlers.RotatingFileHandler(cfg.paths.state_dir / "musicsync.log", maxBytes=5_000_000, backupCount=5)
+    fh.setFormatter(fmt)
+    root.addHandler(fh)
+
+
+# --------------------------------------------------------------------------- small helpers
+def norm(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s or "")
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+
+def strip_feat(s: str) -> str:
+    return re.sub(r"\s*[\(\[]\s*(feat|ft|with)\b.*?[\)\]]", "", s or "", flags=re.I)
+
+
+def safe(s: str, maxlen: int = 80) -> str:
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", s or "").strip(" .")
+    return s[:maxlen].rstrip(" .") or "_"
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def atomic_move(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src, dst)
+    except OSError:  # different filesystem: copy beside the destination, then rename
+        part = dst.with_name(dst.name + ".partial")
+        shutil.copy2(src, part)
+        os.replace(part, dst)
+        src.unlink()
+
+
+def run_cmd(cmd: list[str], logfile: Path, timeout: float, cwd: Path | None = None) -> tuple[int | None, bool]:
+    """Run cmd, stream output to logfile. Returns (exit_code, timed_out). Kills the whole process group on timeout."""
+    with open(logfile, "wb") as out:
+        p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             cwd=str(cwd) if cwd else None, start_new_session=True)
+        try:
+            return p.wait(timeout=timeout), False
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+            return None, True
+
+
+# --------------------------------------------------------------------------- database
+def open_db(cfg) -> sqlite3.Connection:
+    cfg.paths.state_dir.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(cfg.paths.state_dir / "state.db")
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA)
+    have = {r["name"] for r in db.execute("PRAGMA table_info(tracks)")}
+    for col, decl in NEW_COLUMNS.items():           # in-place upgrade of a v1 database
+        if col not in have:
+            db.execute(f"ALTER TABLE tracks ADD COLUMN {col} {decl}")
+    db.commit()
+    return db
+
+
+def sync_tracks(db, tracks: list[dict], now: float) -> None:
+    with db:
+        db.execute("UPDATE tracks SET in_playlist=0")
+        seen = set()
+        pos = 0
+        for t in tracks:
+            if t["id"] in seen:
+                continue
+            seen.add(t["id"])
+            pos += 1
+            db.execute(
+                """INSERT INTO tracks(id,position,in_playlist,title,artist,artists,album,duration_s,added_at,art_url)
+                   VALUES(?,?,1,?,?,?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET position=excluded.position, in_playlist=1, title=excluded.title,
+                     artist=excluded.artist, artists=excluded.artists, album=excluded.album, duration_s=excluded.duration_s,
+                     art_url=COALESCE(excluded.art_url, tracks.art_url)""",
+                (t["id"], pos, t["title"], t["artist"], t["artists"], t["album"], t["duration_s"], now, t.get("art_url")),
+            )
+
+
+# --------------------------------------------------------------------------- playlist sources
+class SpotifyError(RuntimeError):
+    pass
+
+
+def _http_json(url, headers=None, data=None, timeout=30):
+    req = urllib.request.Request(url, data=data, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def _token_path(cfg) -> Path:
+    return cfg.paths.state_dir / "spotify_token.json"
+
+
+def _write_secret(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def _basic(cfg) -> str:
+    return base64.b64encode(f"{cfg.source.client_id}:{cfg.source.client_secret}".encode()).decode()
+
+
+def spotify_access_token(cfg) -> str:
+    p = _token_path(cfg)
+    if not p.exists():
+        raise SpotifyError("no Spotify token yet - run:  musicsync.py spotify-auth")
+    tok = json.loads(p.read_text())
+    if tok.get("expires_at", 0) > time.time() + 60:
+        return tok["access_token"]
+    body = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": tok["refresh_token"]}).encode()
+    try:
+        resp = _http_json("https://accounts.spotify.com/api/token",
+                          {"Authorization": f"Basic {_basic(cfg)}", "Content-Type": "application/x-www-form-urlencoded"}, body)
+    except urllib.error.HTTPError as e:
+        raise SpotifyError(f"token refresh failed: HTTP {e.code} {e.read()[:200]!r}") from e
+    tok["access_token"] = resp["access_token"]
+    tok["expires_at"] = time.time() + resp.get("expires_in", 3600)
+    if resp.get("refresh_token"):
+        tok["refresh_token"] = resp["refresh_token"]
+    _write_secret(p, json.dumps(tok))
+    return tok["access_token"]
+
+
+def _spotify_get(url: str, token: str) -> dict:
+    last = None
+    for attempt in range(5):
+        try:
+            return _http_json(url, {"Authorization": f"Bearer {token}"})
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                wait = int(e.headers.get("Retry-After", "5"))
+                if wait > 120:
+                    raise SpotifyError(f"rate limited by Spotify for {wait}s - will retry next run") from e
+                time.sleep(wait + 1)
+                continue
+            if e.code == 403:
+                raise SpotifyError(
+                    "Spotify returned 403. Since Feb 2026 the app owner needs an active Premium subscription, and "
+                    "playlist items are only readable for playlists you OWN or collaborate on (and the token needs "
+                    "playlist-read-private). Re-run spotify-auth, or switch [source].type to 'csv'.") from e
+            if e.code in (500, 502, 503, 504):
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise SpotifyError(f"HTTP {e.code} from {url}: {e.read()[:200]!r}") from e
+        except urllib.error.URLError as e:
+            last = e
+            time.sleep(2 * (attempt + 1))
+    raise SpotifyError(f"network problem talking to Spotify: {last}")
+
+
+def fetch_spotify(cfg) -> list[dict]:
+    token = spotify_access_token(cfg)
+    pid = cfg.source.playlist_id
+    if not pid:
+        raise SpotifyError("[source].playlist_id is empty")
+    url = f"https://api.spotify.com/v1/playlists/{pid}/items?limit=100&additional_types=track"
+    out = []
+    while url:
+        try:
+            page = _spotify_get(url, token)
+        except SpotifyError as e:
+            if "HTTP 404" in str(e) and "/items" in url:      # pre-2026 API fallback
+                url = url.replace("/items?", "/tracks?")
+                continue
+            raise
+        for it in page.get("items", []):
+            t = it.get("item") or it.get("track")             # 'item' since Feb 2026, 'track' before
+            if not t or t.get("type", "track") != "track" or t.get("is_local") or not t.get("id"):
+                continue
+            artists = [a["name"] for a in t.get("artists", [])]
+            imgs = (t.get("album") or {}).get("images") or []
+            out.append({"art_url": imgs[0]["url"] if imgs else None, "id": t["id"], "title": t["name"], "artist": artists[0] if artists else "Unknown",
+                        "artists": ", ".join(artists) or "Unknown", "album": (t.get("album") or {}).get("name") or "Unknown",
+                        "duration_s": t["duration_ms"] / 1000.0})
+        url = page.get("next")
+    return out
+
+
+def fetch_csv(cfg) -> list[dict]:
+    out = []
+    with open(cfg.source.csv_path, newline="", encoding="utf-8-sig") as f:
+        rd = csv.DictReader(f)
+        cols = {(k or "").lower().strip(): k for k in (rd.fieldnames or [])}
+
+        def col(*names):
+            return next((cols[n] for n in names if n in cols), None)
+
+        c_uri, c_name = col("track uri", "spotify uri", "uri", "track id", "id"), col("track name", "title", "name")
+        c_art, c_alb = col("artist name(s)", "artist name", "artist", "artists"), col("album name", "album")
+        c_dur = col("duration (ms)", "duration_ms", "duration")
+        c_img = col("album image url", "image url", "cover url", "art url")
+        if not (c_uri and c_name and c_art and c_dur):
+            raise RuntimeError(f"CSV needs Track URI, Track Name, Artist Name(s), Duration (ms) columns; got {rd.fieldnames}")
+        for row in rd:
+            tid = re.split(r"[:/]", row[c_uri].strip().split("?")[0])[-1]
+            if not tid:
+                continue
+            artists = [a.strip() for a in re.split(r"[;,]", row[c_art]) if a.strip()]
+            out.append({"art_url": (row.get(c_img) or "").strip() or None if c_img else None,
+                        "id": tid, "title": row[c_name].strip(), "artist": artists[0] if artists else "Unknown",
+                        "artists": ", ".join(artists) or "Unknown", "album": (row.get(c_alb) or "Unknown").strip() if c_alb else "Unknown",
+                        "duration_s": float(row[c_dur]) / 1000.0})
+    return out
+
+
+# --------------------------------------------------------------------------- verification
+def version_conflicts(spotify_title: str, spotify_album: str, *candidate_texts: str) -> list[str]:
+    ref = f" {norm(spotify_title)} {norm(spotify_album)} "
+    cand = f" {norm(' '.join(t for t in candidate_texts if t))} "
+    return [w for w in VERSION_WORDS if f" {norm(w)} " in cand and f" {norm(w)} " not in ref]
+
+
+def deep_decode_error(path: Path) -> str | None:
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return None
+    try:
+        r = subprocess.run([ff, "-v", "error", "-nostdin", "-i", str(path), "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return "decode timed out"
+    if r.returncode != 0 or r.stderr.strip():
+        return (r.stderr.strip() or f"ffmpeg exit {r.returncode}")[:200]
+    return None
+
+
+@dataclass
+class Verdict:
+    ok: bool
+    reason: str = ""
+    codec: str = ""
+    lossless: bool = False
+    sample_rate: int = 0
+    bit_depth: int = 0
+    bitrate_kbps: int = 0
+    delta: float = 0.0
+    flags: str = ""
+
+
+def band_drop_db(path: Path, dur: float) -> float | None:
+    """How far the level falls from 12-15 kHz to everything above 18.5 kHz (mean level, dB), over a 60 s window.
+    Real recordings roll off gradually (a few dB). A FLAC made from a <=160 kbps MP3/AAC/Opus has a cliff where the
+    encoder low-passed it (40+ dB). Returns None if it can't be measured (or the reference band is silent)."""
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return None
+    start = max(0.0, min(30.0, dur / 4))
+
+    def mean_db(chain: str) -> float | None:
+        try:
+            r = subprocess.run([ff, "-nostdin", "-hide_banner", "-ss", f"{start:.1f}", "-t", "60", "-i", str(path),
+                                "-af", chain + ",volumedetect", "-f", "null", "-"], capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            return None
+        m = re.search(r"mean_volume:\s*(-inf|-?[\d.]+) dB", r.stderr)
+        return None if not m else (-200.0 if m.group(1) == "-inf" else float(m.group(1)))
+
+    ref = mean_db("highpass=f=12000,highpass=f=12000,lowpass=f=15000,lowpass=f=15000")
+    top = mean_db(",".join(["highpass=f=18500"] * 3))
+    if ref is None or top is None or ref < -70:
+        return None
+    return ref - top
+
+
+def codec_name(audio) -> str:
+    n = type(audio).__name__
+    if isinstance(audio, FLAC):
+        return "flac"
+    codec = (getattr(audio.info, "codec", "") or "").lower()
+    if codec.startswith("alac"):
+        return "alac"
+    return {"EasyMP4": "aac", "MP4": "aac", "OggOpus": "opus", "OggVorbis": "vorbis", "MP3": "mp3"}.get(n, n.lower())
+
+
+def verify_file(path: Path, t, cfg, require_flac: bool, peer_stem: str = "", force: bool = False) -> Verdict:
+    try:
+        audio = mutagen.File(path, easy=True)
+    except Exception as e:  # noqa: BLE001
+        return Verdict(False, f"unreadable: {e}")
+    if audio is None or getattr(audio, "info", None) is None:
+        return Verdict(False, "unreadable: not a recognised audio file")
+    codec = codec_name(audio)
+    lossless = codec in ("flac", "alac")
+    if require_flac and codec != "flac":
+        return Verdict(False, f"not FLAC (actually {codec})", codec)
+    dur = float(audio.info.length or 0)
+    info = audio.info
+    sr = int(getattr(info, "sample_rate", 0) or 0)
+    bits = int(getattr(info, "bits_per_sample", 0) or 0)
+    br = int(getattr(info, "bitrate", 0) or 0) // 1000
+    if not br and dur:
+        br = int(path.stat().st_size * 8 / dur / 1000)
+    delta = dur - t["duration_s"]
+    facts = dict(codec=codec, lossless=lossless, sample_rate=sr, bit_depth=bits, bitrate_kbps=br, delta=delta)
+    flags = []
+    if not force:
+        if abs(delta) > cfg.verify.length_tol:
+            return Verdict(False, f"duration {dur:.1f}s vs Spotify {t['duration_s']:.1f}s", **facts)
+        tag_title = ((audio.tags or {}).get("title") or [""])[0] if audio.tags else ""
+        bad = version_conflicts(t["title"], t["album"], tag_title, peer_stem or path.stem)
+        if bad:
+            return Verdict(False, f"different version ({', '.join(bad)})", **facts)
+        if abs(delta) > cfg.verify.suspect_delta:
+            flags.append("length_off")
+    else:
+        flags.append("forced")
+    if cfg.verify.deep:
+        err = deep_decode_error(path)
+        if err:
+            return Verdict(False, f"decode error: {err}", **facts)
+    if lossless and cfg.verify.transcode_check != "off" and sr >= 44100:
+        drop = band_drop_db(path, dur)
+        if drop is not None and drop > cfg.verify.transcode_drop_db:
+            if cfg.verify.transcode_check == "reject" and not force:
+                return Verdict(False, f"looks like a lossy transcode (level falls {drop:.0f} dB above 15 kHz)", **facts)
+            flags.append("suspect_transcode")
+    return Verdict(True, "", flags=",".join(flags), **facts)
+
+
+def fill_missing_tags(path: Path, t) -> None:
+    """Only touches FLAC files whose tags are empty; never overwrites existing tags."""
+    try:
+        f = FLAC(path)
+        changed = False
+        for key, val in (("title", t["title"]), ("artist", t["artists"]), ("album", t["album"])):
+            if not f.get(key):
+                f[key] = val
+                changed = True
+        if changed:
+            f.save()
+    except Exception as e:  # noqa: BLE001
+        log.debug("tag fill skipped for %s: %s", path, e)
+
+
+# --------------------------------------------------------------------------- library placement
+def final_path(cfg, db, t, ext: str) -> Path:
+    base = cfg.paths.library / safe(t["artist"]) / safe(t["album"]) / f"{safe(t['artist'])} - {safe(t['title'])}{ext}"
+    if base.exists():
+        owner = db.execute("SELECT id FROM tracks WHERE file_path=?", (str(base),)).fetchone()
+        if not owner or owner["id"] != t["id"]:
+            base = base.with_name(f"{base.stem} [{t['id']}]{ext}")
+    return base
+
+
+def mark_complete(db, cfg, tid: str, path: Path, v: Verdict, source: str, now: float) -> None:
+    with db:
+        db.execute(
+            """UPDATE tracks SET status=?, file_path=?, codec=?, source=?, verified_at=?, last_reason=NULL, next_attempt_at=?,
+                 sample_rate=?, bit_depth=?, bitrate_kbps=?, duration_delta=?, flags=?, art_state=NULL, art_tries=0,
+                 rg_done=0, lufs=NULL WHERE id=?""",
+            ("COMPLETE_FLAC" if v.lossless else "COMPLETE_LOSSY", str(path), v.codec, source, now,
+             0 if v.lossless else now + cfg.upgrade.every_days * 86400,
+             v.sample_rate, v.bit_depth, v.bitrate_kbps, round(v.delta, 2), v.flags or None, tid))
+
+
+def install(cfg, db, t, staged: Path, v: Verdict, source: str, now: float) -> Path:
+    if v.codec == "flac":
+        fill_missing_tags(staged, t)
+    dest = final_path(cfg, db, t, staged.suffix.lower())
+    old = t["file_path"]
+    atomic_move(staged, dest)
+    if old and old != str(dest) and Path(old).exists() and cfg.paths.library in Path(old).parents:
+        Path(old).unlink()
+        log.info("    replaced old file %s", old)
+    mark_complete(db, cfg, t["id"], dest, v, source, now)
+    return dest
+
+
+# --------------------------------------------------------------------------- stage: reconcile + adopt
+def reconcile(db, now: float) -> None:
+    rows = db.execute("SELECT id,title,file_path FROM tracks WHERE status LIKE 'COMPLETE%'").fetchall()
+    with db:
+        for r in rows:
+            if not r["file_path"] or not Path(r["file_path"]).exists():
+                log.warning("file missing on disk, reopening: %s (%s)", r["title"], r["file_path"])
+                db.execute("""UPDATE tracks SET status='PENDING', slsk_attempts=0, fallback_attempts=0, upgrade_attempts=0,
+                              next_attempt_at=0, last_reason='file went missing - reopened', file_path=NULL WHERE id=?""", (r["id"],))
+
+
+def adopt_existing(cfg, db, now: float) -> int:
+    pend = db.execute("""SELECT * FROM tracks WHERE in_playlist=1 AND status='PENDING' AND slsk_attempts=0
+                         AND file_path IS NULL""").fetchall()
+    if not pend or not cfg.paths.library.exists():
+        return 0
+    claimed = {r["file_path"] for r in db.execute("SELECT file_path FROM tracks WHERE file_path IS NOT NULL")}
+    files = []
+    for p in cfg.paths.library.rglob("*"):
+        if p.is_file() and p.suffix.lower() in AUDIO_EXTS and not p.name.startswith(".") and str(p) not in claimed:
+            try:
+                a = mutagen.File(p, easy=True)
+                tags = a.tags if a is not None and a.tags else {}
+                files.append((p, norm(strip_feat((tags.get("title") or [""])[0])), norm((tags.get("artist") or [""])[0]), norm(p.stem)))
+            except Exception:  # noqa: BLE001
+                continue
+    adopted = 0
+    for t in pend:
+        tt, ta = norm(strip_feat(t["title"])), norm(t["artist"])
+        for p, ftitle, fartist, fstem in files:
+            if str(p) in claimed:
+                continue
+            match = (ftitle == tt and ta in fartist) if ftitle else (tt in fstem and ta in fstem)
+            if not match:
+                continue
+            v = verify_file(p, t, cfg, require_flac=False)
+            if not v.ok:
+                log.debug("not adopting %s for %s: %s", p, t["title"], v.reason)
+                continue
+            claimed.add(str(p))
+            mark_complete(db, cfg, t["id"], p, v, "existing", now)
+            adopted += 1
+            break
+    if adopted:
+        log.info("adopted %d files that were already in the library", adopted)
+    return adopted
+
+
+# --------------------------------------------------------------------------- stage: soulseek
+def _port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def soulseek_stage(cfg, db, batch: list, now: float) -> bool:
+    """Returns False if the run looked like an infrastructure failure (no attempts were consumed)."""
+    ts = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    run_dir = cfg.paths.staging / f"slsk-{ts}"
+    shutil.rmtree(run_dir, ignore_errors=True)
+    (run_dir / "dl").mkdir(parents=True)
+    (cfg.paths.staging / ".ndignore").write_text("*\n")          # keep Navidrome out of the staging area
+    csv_path = run_dir / "batch.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["Artist", "Title", "Album", "Length"])
+        for t in batch:
+            w.writerow([t["artist"], t["title"], t["album"], int(round(t["duration_s"]))])
+
+    conf = None
+    if cfg.soulseek.username:
+        conf = cfg.paths.state_dir / "sockseek.conf"
+        _write_secret(conf, f"username = {cfg.soulseek.username}\npassword = {cfg.soulseek.password}\n")
+
+    daemon_proc = None
+    d_log = None
+    remote_url = None
+    logs = cfg.paths.state_dir / "logs"
+    logs.mkdir(exist_ok=True)
+    logfile = logs / f"sockseek-{ts}.log"
+
+    if cfg.soulseek.use_daemon:
+        port = int(cfg.soulseek.daemon_port)
+        remote_url = f"http://127.0.0.1:{port}"
+        if not _port_open("127.0.0.1", port):
+            d_cmd = [cfg.paths.sockseek, "daemon", "--server-ip", "127.0.0.1", "--server-port", str(port)]
+            if conf:
+                d_cmd += ["--config", str(conf)]
+            d_log = open(logs / f"sockseek-daemon-{ts}.log", "wb")
+            daemon_proc = subprocess.Popen(d_cmd, stdout=d_log, stderr=subprocess.STDOUT,
+                                           stdin=subprocess.DEVNULL, start_new_session=True)
+            deadline = time.time() + 20
+            while time.time() < deadline and not _port_open("127.0.0.1", port):
+                if daemon_proc.poll() is not None:
+                    break
+                time.sleep(0.5)
+            if not _port_open("127.0.0.1", port):
+                log.warning("[soulseek] daemon did not start on %s - falling back to local mode", remote_url)
+                remote_url = None
+                try:
+                    daemon_proc.terminate()
+                    daemon_proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+                daemon_proc = None
+            else:
+                time.sleep(5)  # let the daemon settle before searching
+
+    cmd = [cfg.paths.sockseek]
+    if remote_url:
+        cmd += ["--remote", remote_url]
+    elif conf:
+        cmd += ["--config", str(conf)]
+    cmd += [str(csv_path), "-o", str(run_dir / "dl"),
+            "--format", "flac",                                    # HARD requirement (pref-format would fall back to mp3)
+            "--length-tol", str(cfg.soulseek.length_tol),
+            "--search-timeout", str(cfg.soulseek.search_timeout_ms),
+            "--concurrent-jobs", str(cfg.soulseek.concurrent_jobs),
+            "--concurrent-searches", str(cfg.soulseek.concurrent_searches),
+            "--name-format", "{snum}__{slsk-filename}",            # row number -> unambiguous track mapping
+            "--invalid-replace-str", "_", "--no-progress",
+            "--index-path", str(run_dir / "sockseek-index.csv")]
+    cmd += list(cfg.soulseek.extra_args)
+
+    log.info("[soulseek] %d tracks -> sockseek%s (timeout %dms, log: %s)",
+             len(batch), f" daemon {remote_url}" if remote_url else "", cfg.soulseek.search_timeout_ms, logfile)
+    try:
+        code, timed_out = run_cmd(cmd, logfile, cfg.soulseek.run_timeout_minutes * 60)
+    finally:
+        if daemon_proc is not None and daemon_proc.poll() is None:
+            try:
+                os.killpg(daemon_proc.pid, signal.SIGTERM)
+                daemon_proc.wait(timeout=10)
+            except Exception:  # noqa: BLE001
+                try:
+                    os.killpg(daemon_proc.pid, signal.SIGKILL)
+                except Exception:  # noqa: BLE001
+                    pass
+        if d_log is not None:
+            d_log.close()
+    text = logfile.read_text(errors="replace")
+    completed = re.search(r"Completed: (\d+) succeeded, (\d+) failed", text)
+    ran_ok = bool(completed) and code in (0, 1)
+    if not ran_ok:
+        log.error("[soulseek] sockseek did not finish cleanly (exit=%s, timeout=%s) - attempts NOT consumed. See %s", code, timed_out, logfile)
+
+    reasons = {m.group(2).strip(): m.group(1) for m in re.finditer(r"SongJob: failed \[(.+?)\]: (.+)$", text, re.M)}
+    found = {}
+    for p in (run_dir / "dl").rglob("*"):
+        m = re.match(r"(\d+)__(.*)", p.name)
+        if p.is_file() and m and p.suffix.lower() in AUDIO_EXTS:
+            found[int(m.group(1))] = (p, Path(m.group(2)).stem)
+
+    got = 0
+    for idx, t in enumerate(batch, 1):
+        upgrading = t["status"] == "COMPLETE_LOSSY"
+        label = f"{t['artist']} - {t['title']}"
+        reason = None
+        if idx in found:
+            p, peer_stem = found[idx]
+            v = verify_file(p, t, cfg, require_flac=True, peer_stem=peer_stem)
+            if v.ok:
+                dest = install(cfg, db, t, p, v, "soulseek", now)
+                got += 1
+                log.info("  OK   FLAC  %s", label)
+                reason = ""
+            else:
+                reason = f"VERIFY_FAILED: {v.reason}"
+                log.info("  REJECT     %s  (%s)", label, v.reason)
+        else:
+            reason = reasons.get(label, "NO_RESULT" if ran_ok else "NOT_RUN")
+            log.info("  miss       %s  (%s)", label, reason)
+        if reason == "":                                             # success
+            if upgrading:
+                with db:
+                    db.execute("UPDATE tracks SET upgrade_attempts=upgrade_attempts+1, last_attempt_at=? WHERE id=?", (now, t["id"]))
+            else:
+                with db:
+                    db.execute("UPDATE tracks SET slsk_attempts=slsk_attempts+1, last_attempt_at=? WHERE id=?", (now, t["id"]))
+            continue
+        if not ran_ok:                                               # infra failure: don't burn the retry budget
+            with db:
+                db.execute("UPDATE tracks SET last_reason=?, last_attempt_at=? WHERE id=?", (f"infra: {reason}", now, t["id"]))
+            continue
+        with db:
+            if upgrading:
+                db.execute("""UPDATE tracks SET upgrade_attempts=upgrade_attempts+1, last_attempt_at=?, last_reason=?,
+                              next_attempt_at=? WHERE id=?""",
+                           (now, f"upgrade: {reason}", now + cfg.upgrade.every_days * 86400, t["id"]))
+            else:
+                db.execute("""UPDATE tracks SET slsk_attempts=slsk_attempts+1, last_attempt_at=?, last_reason=?,
+                              next_attempt_at=? WHERE id=?""",
+                           (now, reason, now + cfg.soulseek.min_gap_hours * 3600, t["id"]))
+    log.info("[soulseek] got %d/%d FLAC this run", got, len(batch))
+    shutil.rmtree(run_dir, ignore_errors=True)
+    for old in sorted(logs.glob("sockseek-*.log"))[:-14]:
+        old.unlink()
+    return ran_ok
+
+
+# --------------------------------------------------------------------------- stage: spotdl fallback
+def fallback_stage(cfg, db, batch: list, now: float) -> bool:
+    spotdl = shutil.which(cfg.paths.spotdl)
+    if not spotdl:
+        log.error("[spotdl] '%s' not found - fallback skipped", cfg.paths.spotdl)
+        return False
+    logs = cfg.paths.state_dir / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    log.info("[spotdl] fallback for %d tracks whose Soulseek attempts are used up", len(batch))
+    for t in batch:
+        label = f"{t['artist']} - {t['title']}"
+        d = cfg.paths.staging / f"fb-{t['id']}"
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        cmd = [spotdl, "download", f"https://open.spotify.com/track/{t['id']}",
+               "--output", "{artist} - {title}.{output-ext}",
+               "--format", cfg.fallback.format, "--audio", *cfg.fallback.audio]
+        if cfg.fallback.client_id:
+            cmd += ["--client-id", cfg.fallback.client_id, "--client-secret", cfg.fallback.client_secret]
+        cmd += list(cfg.fallback.extra_args)
+        code, timed_out = run_cmd(cmd, logs / f"spotdl-{t['id']}.log", cfg.fallback.per_track_timeout_s, cwd=d)
+        files = [p for p in d.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTS]
+        reason = ""
+        if timed_out:
+            reason = "spotdl timed out"
+        elif not files:
+            reason = f"spotdl produced no file (exit {code})"
+        else:
+            v = verify_file(files[0], t, cfg, require_flac=False)
+            if v.ok:
+                install(cfg, db, t, files[0], v, "spotdl", now)
+                log.info("  OK   %-5s %s", v.codec, label)
+            else:
+                reason = f"VERIFY_FAILED: {v.reason}"
+        shutil.rmtree(d, ignore_errors=True)
+        if not reason:
+            (logs / f"spotdl-{t['id']}.log").unlink(missing_ok=True)
+        with db:
+            if reason:
+                log.info("  FAIL       %s  (%s)", label, reason)
+                n = t["fallback_attempts"] + 1
+                exhausted = n >= cfg.fallback.max_attempts
+                # If YouTube recovery is enabled, leave status PENDING until youtube_stage tries once.
+                next_status = "PENDING" if (not exhausted or (cfg.youtube.enabled and not t["yt_attempted"])) else "GAVE_UP"
+                db.execute("""UPDATE tracks SET fallback_attempts=?, last_attempt_at=?, last_reason=?, next_attempt_at=?, status=? WHERE id=?""",
+                           (n, now, f"fallback: {reason}", now + cfg.fallback.min_gap_hours * 3600, next_status, t["id"]))
+            else:
+                db.execute("UPDATE tracks SET fallback_attempts=fallback_attempts+1, last_attempt_at=? WHERE id=?", (now, t["id"]))
+    return True
+
+
+# --------------------------------------------------------------------------- stage: youtube recovery (yt-dlp)
+def youtube_stage(cfg, db, batch: list, now: float) -> bool:
+    ytdlp = shutil.which("yt-dlp")
+    if not ytdlp:
+        log.warning("[youtube] yt-dlp not found - recovery skipped")
+        return False
+    logs = cfg.paths.state_dir / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    log.info("[youtube] duration-verified recovery for %d track(s)", len(batch))
+    got = 0
+    for t in batch:
+        label = f"{t['artist']} - {t['title']}"
+        query = f"ytsearch5:{t['artist']} {t['title']}"
+        reason = ""
+        d = cfg.paths.staging / f"yt-{t['id']}"
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        try:
+            res = subprocess.run(
+                [ytdlp, "--flat-playlist", "--dump-single-json", query],
+                capture_output=True, text=True, timeout=90,
+            )
+            if res.returncode != 0:
+                reason = f"yt-dlp search failed (exit {res.returncode})"
+            else:
+                entries = (json.loads(res.stdout) or {}).get("entries") or []
+                candidates = [
+                    (abs(float(e["duration"]) - float(t["duration_s"])), e.get("title", ""), e.get("id", ""))
+                    for e in entries if e.get("duration") is not None and e.get("id")
+                ]
+                if not candidates:
+                    reason = "no usable YouTube results with duration"
+                else:
+                    candidates.sort()
+                    diff, vtitle, vid = candidates[0]
+                    if diff > cfg.youtube.max_diff_s:
+                        reason = f"duration diff {diff:.1f}s > {cfg.youtube.max_diff_s:.1f}s ({vtitle})"
+                    else:
+                        out_tmpl = str(d / f"{safe(t['artist'])} - {safe(t['title'])}.%(ext)s")
+                        dl_cmd = [
+                            ytdlp, "-f", "bestaudio[ext=m4a]/bestaudio/best",
+                            "--extract-audio", "--audio-format", cfg.youtube.format, "--audio-quality", "2",
+                            "--no-playlist", "--no-overwrites", "--retries", "3", "--fragment-retries", "3",
+                            "-o", out_tmpl, f"https://www.youtube.com/watch?v={vid}",
+                        ]
+                        code, timed_out = run_cmd(dl_cmd, logs / f"yt-{t['id']}.log", cfg.youtube.per_track_timeout_s, cwd=d)
+                        files = [p for p in d.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTS]
+                        if timed_out:
+                            reason = "yt-dlp download timed out"
+                        elif not files:
+                            reason = f"yt-dlp produced no file (exit {code})"
+                        else:
+                            v = verify_file(files[0], t, cfg, require_flac=False)
+                            if v.ok:
+                                install(cfg, db, t, files[0], v, "youtube_recovery", now)
+                                log.info("  OK   %-5s %s  (yt diff %.1fs)", v.codec, label, diff)
+                                got += 1
+                            else:
+                                reason = f"VERIFY_FAILED: {v.reason}"
+        except subprocess.TimeoutExpired:
+            reason = "yt-dlp search timed out"
+        except Exception as e:  # noqa: BLE001
+            reason = str(e)
+        shutil.rmtree(d, ignore_errors=True)
+        if not reason:
+            (logs / f"yt-{t['id']}.log").unlink(missing_ok=True)
+        with db:
+            if reason:
+                log.info("  FAIL       %s  (youtube: %s)", label, reason)
+                db.execute("UPDATE tracks SET yt_attempted=1, last_attempt_at=?, last_reason=?, status='GAVE_UP' WHERE id=?",
+                           (now, f"youtube: {reason}", t["id"]))
+            else:
+                db.execute("UPDATE tracks SET yt_attempted=1, last_attempt_at=? WHERE id=?", (now, t["id"]))
+    log.info("[youtube] recovered %d/%d track(s)", got, len(batch))
+    return True
+
+
+# --------------------------------------------------------------------------- stage: inbox (failsafe for files you own)
+def _tags_of(p: Path):
+    try:
+        a = mutagen.File(p, easy=True)
+        tags = a.tags if a is not None and a.tags else {}
+        return norm(strip_feat((tags.get("title") or [""])[0])), norm((tags.get("artist") or [""])[0]), norm(p.stem)
+    except Exception:  # noqa: BLE001
+        return "", "", norm(p.stem)
+
+
+def inbox_stage(cfg, db, now: float) -> int:
+    """Files dropped in the inbox (or uploaded in the web UI as '<trackid>__name.ext') are matched to tracks,
+    verified exactly like downloads, and filed. '<trackid>!__name.ext' skips the length/version checks."""
+    inbox = cfg.paths.inbox
+    if not inbox.exists():
+        return 0
+    files = [p for p in sorted(inbox.iterdir()) if p.is_file() and p.suffix.lower() in AUDIO_EXTS and not p.name.startswith(".")]
+    if not files:
+        return 0
+    (inbox / ".ndignore").write_text("*\n")
+    rejected = inbox / "_rejected"
+    wanted = db.execute("SELECT * FROM tracks WHERE in_playlist=1 AND status IN ('PENDING','GAVE_UP','COMPLETE_LOSSY')").fetchall()
+    log.info("[inbox] %d file(s) to look at", len(files))
+    done = 0
+    for p in files:
+        target, explicit, force = None, False, False
+        m = re.match(r"([A-Za-z0-9]{6,32})(!?)__", p.name)
+        if m:
+            target = db.execute("SELECT * FROM tracks WHERE id=?", (m.group(1),)).fetchone()
+            explicit, force = bool(target), m.group(2) == "!"
+        if target is None:
+            ft, fa, fs = _tags_of(p)
+            for t in wanted:
+                tt, ta = norm(strip_feat(t["title"])), norm(t["artist"])
+                if (ft == tt and ta in fa) if ft else (tt in fs and ta in fs):
+                    target = t
+                    break
+        if target is None:
+            log.info("  no match yet: %s (left in inbox)", p.name)
+            continue
+        v = verify_file(p, target, cfg, require_flac=False, force=force)
+        if v.ok and not explicit and target["status"] == "COMPLETE_LOSSY" and not v.lossless:
+            v = Verdict(False, "not an upgrade (still lossy)")
+        label = f"{target['artist']} - {target['title']}"
+        if v.ok:
+            install(cfg, db, target, p, v, "inbox", now)
+            done += 1
+            log.info("  OK   %-5s %s  <- inbox (%s)", v.codec, label, p.name)
+        else:
+            rejected.mkdir(exist_ok=True)
+            os.replace(p, rejected / p.name)
+            with db:
+                db.execute("UPDATE tracks SET last_reason=? WHERE id=?", (f"inbox: {v.reason}", target["id"]))
+            log.info("  REJECT     %s  (%s) -> _rejected/", label, v.reason)
+    return done
+
+
+# --------------------------------------------------------------------------- stage: album art
+ART_NAMES = ("cover", "folder", "front")
+
+
+def _img_ext(data: bytes) -> str | None:
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    return None
+
+
+def embedded_art(path: Path) -> bytes | None:
+    try:
+        a = mutagen.File(path)
+        if a is None:
+            return None
+        if isinstance(a, FLAC):
+            return a.pictures[0].data if a.pictures else None
+        n = type(a).__name__
+        if n == "MP4":
+            covr = (a.tags or {}).get("covr")
+            return bytes(covr[0]) if covr else None
+        if n == "MP3":
+            apics = a.tags.getall("APIC") if a.tags else []
+            return apics[0].data if apics else None
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def fetch_image(url: str, timeout: float) -> bytes | None:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "musicsync/2"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(10_000_001)
+    except Exception as e:  # noqa: BLE001
+        log.debug("art download failed %s: %s", url, e)
+        return None
+    return data if _img_ext(data) and 2000 < len(data) <= 10_000_000 else None
+
+
+def _image_dimensions(data: bytes, mime: str) -> tuple[int, int]:
+    if mime == "image/png" and len(data) >= 24:
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    i = 2
+    while i + 4 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        i += 2
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            continue
+        if i + 2 > len(data):
+            break
+        length = int.from_bytes(data[i:i + 2], "big")
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                      0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and i + 7 <= len(data):
+            return int.from_bytes(data[i + 5:i + 7], "big"), int.from_bytes(data[i + 3:i + 5], "big")
+        if length < 2:
+            break
+        i += length
+    return 0, 0
+
+
+def find_musicbrainz_cover(artist: str, album: str, timeout: float, mb_cache: dict) -> bytes | None:
+    """Strict MusicBrainz release-group -> Cover Art Archive front-500 fallback (from fix_missing_artwork.py)."""
+    key = (norm(artist), norm(album))
+    if not key[0] or not key[1]:
+        return None
+    if key in mb_cache:
+        return mb_cache[key]
+    ua = "musicsync-artwork/1.0 (personal music library)"
+    try:
+        query = f'releasegroup:"{album}" AND artist:"{artist}"'
+        url = "https://musicbrainz.org/ws/2/release-group/?" + urllib.parse.urlencode(
+            {"query": query, "fmt": "json", "limit": "10"})
+        data = _http_json(url, headers={"User-Agent": ua}, timeout=timeout)
+        time.sleep(1.1)  # respect MusicBrainz rate limit
+        exact = []
+        for item in data.get("release-groups", []):
+            title = item.get("title", "")
+            credit = "".join(
+                part.get("name", "") + part.get("joinphrase", "")
+                for part in item.get("artist-credit", []) if isinstance(part, dict)
+            )
+            if norm(title) == norm(album) and norm(credit) == norm(artist) and int(item.get("score", 0)) >= 95:
+                exact.append(item)
+        if len(exact) != 1:
+            mb_cache[key] = None
+            return None
+        art_url = f"https://coverartarchive.org/release-group/{exact[0]['id']}/front-500"
+        req = urllib.request.Request(art_url, headers={"User-Agent": ua})
+        with urllib.request.urlopen(req, timeout=max(timeout, 25)) as r:
+            img = r.read(10_000_001)
+        mb_cache[key] = img if _img_ext(img) and 2000 < len(img) <= 10_000_000 else None
+        return mb_cache[key]
+    except Exception as e:  # noqa: BLE001
+        log.debug("MusicBrainz artwork lookup skipped for %s - %s: %s", artist, album, e)
+        mb_cache[key] = None
+        return None
+
+
+def embed_art(path: Path, data: bytes) -> bool:
+    ext = _img_ext(data)
+    mime = "image/png" if ext == ".png" else "image/jpeg"
+    try:
+        a = mutagen.File(path)
+        if isinstance(a, FLAC):
+            pic = Picture()
+            pic.type, pic.mime, pic.desc, pic.data = 3, mime, "Front cover", data
+            pic.width, pic.height = _image_dimensions(data, mime)
+            pic.depth, pic.colors = 24, 0
+            a.add_picture(pic)
+            a.save()
+            return True
+        n = type(a).__name__
+        if n == "MP4":
+            a["covr"] = [MP4Cover(data, imageformat=MP4Cover.FORMAT_PNG if ext == ".png" else MP4Cover.FORMAT_JPEG)]
+            a.save()
+            return True
+        if n == "MP3":
+            from mutagen.id3 import APIC
+            if a.tags is None:
+                a.add_tags()
+            a.tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=data))
+            a.save()
+            return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not embed art in %s: %s", path, e)
+    return False
+
+
+def art_stage(cfg, db) -> None:
+    rows = db.execute("""SELECT * FROM tracks WHERE in_playlist=1 AND status LIKE 'COMPLETE%' AND file_path IS NOT NULL
+                         AND (art_state IS NULL OR (art_state='failed' AND art_tries < ?))""", (cfg.art.max_tries,)).fetchall()
+    if not rows:
+        return
+    cache: dict[str, bytes | None] = {}
+    mb_cache: dict[tuple[str, str], bytes | None] = {}
+    n_embed = n_mb = n_folder = n_fail = n_none = 0
+    for t in rows:
+        p = Path(t["file_path"])
+        if not p.exists():
+            continue
+        data = embedded_art(p)
+        state = "embedded" if data else None
+        if not data:
+            url = t["art_url"]
+            img = None
+            if url:
+                if url not in cache:
+                    cache[url] = fetch_image(url, cfg.art.timeout_s)
+                img = cache[url]
+            used_mb = False
+            if not img and cfg.art.musicbrainz_fallback:
+                img = find_musicbrainz_cover(t["artist"], t["album"], cfg.art.timeout_s, mb_cache)
+                used_mb = bool(img)
+            if img and embed_art(p, img):
+                data, state = img, "embedded"
+                n_embed += 1
+                n_mb += used_mb
+            else:
+                state = "failed" if url else "none"
+        if cfg.art.folder_cover and data and p.parent != cfg.paths.library \
+                and not any(next(p.parent.glob(f"{n}.*"), None) for n in ART_NAMES):
+            atomic_write_bytes(p.parent / f"cover{_img_ext(data) or '.jpg'}", data)
+            n_folder += 1
+        n_fail += state == "failed"
+        n_none += state == "none"
+        with db:
+            db.execute("UPDATE tracks SET art_state=?, art_tries=art_tries+? WHERE id=?", (state, 1 if state == "failed" else 0, t["id"]))
+    log.info("[art] embedded %d new covers (%d via MusicBrainz), wrote %d folder covers, %d failed, %d without any source",
+             n_embed, n_mb, n_folder, n_fail, n_none)
+
+
+# --------------------------------------------------------------------------- stage: loudness (ReplayGain)
+def measure_loudness(path: Path):
+    ff = shutil.which("ffmpeg")
+    try:
+        r = subprocess.run([ff, "-nostdin", "-hide_banner", "-i", str(path), "-af", "ebur128=peak=true", "-f", "null", "-"],
+                           capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        return None
+    i = re.findall(r"I:\s+(-?\d+(?:\.\d+)?) LUFS", r.stderr)
+    pk = re.findall(r"Peak:\s+(-?\d+(?:\.\d+)?) dBFS", r.stderr)
+    if not i:
+        return None
+    return float(i[-1]), (float(pk[-1]) if pk else 0.0)
+
+
+def write_replaygain(path: Path, gain_db: float, peak_lin: float) -> bool:
+    gain, peak = f"{gain_db:+.2f} dB", f"{peak_lin:.6f}"
+    try:
+        a = mutagen.File(path)
+        if isinstance(a, FLAC):
+            a["REPLAYGAIN_TRACK_GAIN"], a["REPLAYGAIN_TRACK_PEAK"] = gain, peak
+            a.save()
+            return True
+        n = type(a).__name__
+        if n == "MP4":
+            a["----:com.apple.iTunes:REPLAYGAIN_TRACK_GAIN"] = [MP4FreeForm(gain.encode())]
+            a["----:com.apple.iTunes:REPLAYGAIN_TRACK_PEAK"] = [MP4FreeForm(peak.encode())]
+            a.save()
+            return True
+        if n == "MP3":
+            from mutagen.id3 import TXXX
+            if a.tags is None:
+                a.add_tags()
+            a.tags.add(TXXX(encoding=3, desc="REPLAYGAIN_TRACK_GAIN", text=gain))
+            a.tags.add(TXXX(encoding=3, desc="REPLAYGAIN_TRACK_PEAK", text=peak))
+            a.save()
+            return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not write ReplayGain to %s: %s", path, e)
+    return False
+
+
+def loudness_stage(cfg, db) -> None:
+    if not shutil.which("ffmpeg"):
+        log.warning("[loudness] ffmpeg not found - skipped")
+        return
+    rows = db.execute("""SELECT id,file_path FROM tracks WHERE in_playlist=1 AND status LIKE 'COMPLETE%' AND rg_done=0
+                         AND file_path IS NOT NULL LIMIT ?""", (cfg.loudness.max_per_run,)).fetchall()
+    if not rows:
+        return
+    ok = 0
+    for r in rows:
+        p = Path(r["file_path"])
+        m = measure_loudness(p) if p.exists() else None
+        lufs = None
+        if m:
+            lufs, peak_db = m
+            if write_replaygain(p, cfg.loudness.target_lufs - lufs, 10 ** (peak_db / 20)):
+                ok += 1
+        with db:
+            db.execute("UPDATE tracks SET rg_done=1, lufs=? WHERE id=?", (lufs, r["id"]))
+    log.info("[loudness] tagged %d of %d files with ReplayGain (target %.0f LUFS)", ok, len(rows), cfg.loudness.target_lufs)
+
+
+# --------------------------------------------------------------------------- stage: synced lyrics (LRCLIB)
+def lyrics_stage(cfg, db) -> None:
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import lrclib
+    except Exception as e:  # noqa: BLE001
+        log.warning("[lyrics] could not import lrclib module: %s", e)
+        return
+    now_iso = lrclib.utc_now()
+    rows = db.execute(
+        """SELECT t.id, t.title, t.artist, t.album, t.duration_s, t.file_path
+             FROM tracks t
+        LEFT JOIN track_lyrics tl ON tl.track_id = t.id
+            WHERE t.in_playlist=1 AND t.status LIKE 'COMPLETE%' AND t.file_path IS NOT NULL
+              AND (tl.track_id IS NULL OR (tl.status='RETRY' AND (tl.next_attempt_at IS NULL OR tl.next_attempt_at <= ?)))
+            ORDER BY t.position LIMIT ?""",
+        (now_iso, cfg.lyrics.max_per_run),
+    ).fetchall()
+    if not rows:
+        return
+    ok = fail = 0
+    for r in rows:
+        p = Path(r["file_path"])
+        if not p.exists():
+            continue
+        if p.with_suffix(".lrc").exists():
+            now_s = lrclib.utc_now()
+            with db:
+                db.execute(
+                    """INSERT INTO track_lyrics (track_id, status, source, sync_type, lyrics_path, verified, attempt_count, updated_at)
+                       VALUES (?, 'VERIFIED', 'existing', 'synced', ?, 1, 0, ?)
+                       ON CONFLICT(track_id) DO UPDATE SET status='VERIFIED', lyrics_path=excluded.lyrics_path, verified=1, updated_at=excluded.updated_at""",
+                    (r["id"], str(p.with_suffix(".lrc")), now_s),
+                )
+            ok += 1
+            continue
+        success, msg = lrclib.process_track(db, dict(r), throttle_s=cfg.lyrics.throttle_s)
+        if success:
+            ok += 1
+            log.info("  LRC  %s - %s  (%s)", r["artist"], r["title"], msg)
+        else:
+            fail += 1
+            log.debug("  no lrc  %s - %s  (%s)", r["artist"], r["title"], msg)
+    log.info("[lyrics] LRCLIB synced %d ok, %d unavailable/retry (of %d checked)", ok, fail, len(rows))
+
+
+# --------------------------------------------------------------------------- outputs
+def write_outputs(cfg, db) -> dict:
+    lines = ["#EXTM3U"]
+    have = 0
+    rows = db.execute("SELECT * FROM tracks WHERE in_playlist=1 ORDER BY position").fetchall()
+    pf = cfg.paths.playlist_file
+    for r in rows:
+        if r["file_path"] and Path(r["file_path"]).exists():
+            have += 1
+            lines += [f"#EXTINF:{int(r['duration_s'])},{r['artists']} - {r['title']}",
+                      os.path.relpath(r["file_path"], pf.parent).replace(os.sep, "/")]
+    atomic_write(pf, "\n".join(lines) + "\n")
+    counts = {s: n for s, n in db.execute("SELECT status, COUNT(*) FROM tracks WHERE in_playlist=1 GROUP BY status")}
+    lyrics_counts = dict(db.execute(
+        "SELECT tl.status, COUNT(*) FROM track_lyrics tl JOIN tracks t ON t.id=tl.track_id WHERE t.in_playlist=1 GROUP BY tl.status"
+    ).fetchall())
+    missing = [r for r in rows if not (r["file_path"] and Path(r["file_path"]).exists())]
+    atomic_write(cfg.paths.state_dir / "missing.tsv",
+                 "position\tid\tartist\ttitle\tslsk_attempts\tfallback_attempts\tlast_reason\n" +
+                 "".join(f"{r['position']}\t{r['id']}\t{r['artist']}\t{r['title']}\t{r['slsk_attempts']}\t{r['fallback_attempts']}\t{r['last_reason'] or ''}\n"
+                         for r in missing))
+    summary = {"playlist_tracks": len(rows), "in_m3u": have, "missing": len(missing), "by_status": counts,
+               "lyrics": lyrics_counts,
+               "no_art": sum(1 for r in rows if r["art_state"] in ("none", "failed")),
+               "flagged": sum(1 for r in rows if r["flags"]),
+               "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
+    atomic_write(cfg.paths.state_dir / "status.json", json.dumps(summary, indent=2))
+    return summary
+
+
+# --------------------------------------------------------------------------- commands
+def cmd_run(cfg, args) -> int:
+    cfg.paths.state_dir.mkdir(parents=True, exist_ok=True)
+    lock = open(cfg.paths.state_dir / "musicsync.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log.warning("another musicsync run is still in progress - exiting")
+        return 0
+    now = args.now or time.time()
+    db = open_db(cfg)
+    errors = 0
+    log.info("=== musicsync run start ===")
+    if cfg.paths.staging.exists():                      # leftovers from a crashed run
+        for leftover in cfg.paths.staging.iterdir():
+            if leftover.is_dir():
+                shutil.rmtree(leftover, ignore_errors=True)
+
+    try:
+        tracks = fetch_spotify(cfg) if cfg.source.type == "spotify" else fetch_csv(cfg)
+        sync_tracks(db, tracks, now)
+        log.info("playlist: %d tracks", len(tracks))
+    except Exception as e:  # noqa: BLE001
+        errors += 1
+        log.error("could not read playlist (%s) - continuing with the last known state", e)
+
+    reconcile(db, now)
+    adopt_existing(cfg, db, now)
+    if not args.dry_run:
+        inbox_stage(cfg, db, now)
+
+    gap_ok = "1=1" if args.ignore_gap else "next_attempt_at <= :now"
+    soulseek_due = db.execute(
+        f"""SELECT * FROM tracks WHERE in_playlist=1 AND {gap_ok} AND (
+              (status='PENDING' AND slsk_attempts < :max)
+              OR (status='COMPLETE_LOSSY' AND :upg AND upgrade_attempts < :umax))
+            ORDER BY (status='COMPLETE_LOSSY'), slsk_attempts, position LIMIT :lim""",
+        {"now": now, "max": cfg.soulseek.max_attempts, "upg": int(cfg.upgrade.enabled),
+         "umax": cfg.upgrade.max_attempts, "lim": cfg.soulseek.max_tracks_per_run}).fetchall()
+    fallback_due = db.execute(
+        f"""SELECT * FROM tracks WHERE in_playlist=1 AND {gap_ok} AND status='PENDING'
+              AND slsk_attempts >= :max AND fallback_attempts < :fmax ORDER BY position""",
+        {"now": now, "max": cfg.soulseek.max_attempts, "fmax": cfg.fallback.max_attempts}).fetchall() if cfg.fallback.enabled else []
+    yt_due = db.execute(
+        """SELECT * FROM tracks WHERE in_playlist=1 AND status='PENDING' AND yt_attempted=0
+              AND slsk_attempts >= :max AND fallback_attempts >= :fmax ORDER BY position""",
+        {"max": cfg.soulseek.max_attempts, "fmax": cfg.fallback.max_attempts}).fetchall() if cfg.youtube.enabled else []
+    log.info("due now: %d for Soulseek, %d for spotdl fallback, %d for YouTube recovery", len(soulseek_due), len(fallback_due), len(yt_due))
+
+    if args.dry_run:
+        for t in soulseek_due:
+            log.info("  [dry-run] soulseek  %s - %s (attempt %d)", t["artist"], t["title"], t["slsk_attempts"] + 1)
+        for t in fallback_due:
+            log.info("  [dry-run] spotdl    %s - %s", t["artist"], t["title"])
+        for t in yt_due:
+            log.info("  [dry-run] youtube   %s - %s", t["artist"], t["title"])
+        return 0
+
+    if soulseek_due and not args.skip_soulseek:
+        if not shutil.which(cfg.paths.sockseek) and not Path(cfg.paths.sockseek).exists():
+            log.error("sockseek binary not found at %s", cfg.paths.sockseek)
+            errors += 1
+        elif not soulseek_stage(cfg, db, soulseek_due, now):
+            errors += 1
+        # tracks that just used their last Soulseek attempt can go to fallback in the same run only
+        # if they were already past the gap; otherwise they wait for tomorrow (by design).
+    if fallback_due and not args.skip_fallback:
+        if not fallback_stage(cfg, db, fallback_due, now):
+            errors += 1
+    if yt_due and not args.skip_fallback:
+        youtube_stage(cfg, db, yt_due, now)
+
+    if cfg.art.enabled:
+        art_stage(cfg, db)
+    if cfg.loudness.enabled:
+        loudness_stage(cfg, db)
+    if cfg.lyrics.enabled:
+        lyrics_stage(cfg, db)
+
+    if cfg.paths.lyrics_script and Path(cfg.paths.lyrics_script).exists():
+        log.info("[lyrics] running %s", cfg.paths.lyrics_script)
+        code, _ = run_cmd([sys.executable, str(cfg.paths.lyrics_script), str(cfg.paths.library)],
+                          cfg.paths.state_dir / "logs" / "lyrics.log", 3600)
+        if code != 0:
+            log.warning("[lyrics] script exited with %s (non-fatal)", code)
+
+    s = write_outputs(cfg, db)
+    log.info("=== done: %d/%d tracks in playlist file | %s | %d missing (see %s) ===",
+             s["in_m3u"], s["playlist_tracks"], s["by_status"], s["missing"], cfg.paths.state_dir / "missing.tsv")
+    return 1 if errors else 0
+
+
+def cmd_status(cfg, args) -> int:
+    db = open_db(cfg)
+    print("by status:", dict(db.execute("SELECT status, COUNT(*) FROM tracks WHERE in_playlist=1 GROUP BY status").fetchall()))
+    print("lyrics:", dict(db.execute(
+        "SELECT tl.status, COUNT(*) FROM track_lyrics tl JOIN tracks t ON t.id=tl.track_id WHERE t.in_playlist=1 GROUP BY tl.status"
+    ).fetchall()))
+    print("\nsoulseek attempts used (pending tracks):",
+          dict(db.execute("SELECT slsk_attempts, COUNT(*) FROM tracks WHERE in_playlist=1 AND status='PENDING' GROUP BY 1").fetchall()))
+    print("\nlatest problems:")
+    for r in db.execute("""SELECT artist,title,status,slsk_attempts,fallback_attempts,last_reason FROM tracks
+                           WHERE in_playlist=1 AND status IN ('PENDING','GAVE_UP') AND last_reason IS NOT NULL
+                           ORDER BY last_attempt_at DESC LIMIT 25"""):
+        print(f"  [{r['status']}] {r['artist']} - {r['title']}  (slsk {r['slsk_attempts']}, fb {r['fallback_attempts']}): {r['last_reason']}")
+    return 0
+
+
+def cmd_audit(cfg, args) -> int:
+    """Why might a track not sound like the Spotify version? List everything that could explain it."""
+    db = open_db(cfg)
+    q = lambda sql: db.execute(sql).fetchall()  # noqa: E731
+    print("copies by origin:", {f"{r['source']}/{r['codec']}": r["n"] for r in q(
+        "SELECT source, codec, COUNT(*) n FROM tracks WHERE in_playlist=1 AND file_path IS NOT NULL GROUP BY 1,2")})
+
+    def show(title, sql, fmt):
+        rows = q(sql)
+        print(f"\n{title}: {len(rows)}")
+        for r in rows[:40]:
+            print("  " + fmt(r))
+    base = "SELECT * FROM tracks WHERE in_playlist=1 AND file_path IS NOT NULL AND "
+    show("lossy copies (YouTube/other sources, usually <=160 kbps)", base + "status='COMPLETE_LOSSY' ORDER BY position",
+         lambda r: f"{r['artist']} - {r['title']}  [{r['source']} {r['codec']} {r['bitrate_kbps']}k]")
+    show("length differs from Spotify by >1.5 s (other edit/master?)", base + "flags LIKE '%length_off%' ORDER BY ABS(duration_delta) DESC",
+         lambda r: f"{r['artist']} - {r['title']}  [{r['duration_delta']:+.1f}s, {r['source']}]")
+    show("FLAC that looks transcoded from a lossy file", base + "flags LIKE '%suspect_transcode%' ORDER BY position",
+         lambda r: f"{r['artist']} - {r['title']}  [{r['source']}]")
+    show("accepted manually with checks skipped", base + "flags LIKE '%forced%' ORDER BY position",
+         lambda r: f"{r['artist']} - {r['title']}")
+    show("no album art anywhere", "SELECT * FROM tracks WHERE in_playlist=1 AND art_state IN ('none','failed') ORDER BY position",
+         lambda r: f"{r['artist']} - {r['album']} ({r['art_state']})")
+    return 0
+
+
+def cmd_rebase_paths(cfg, args) -> int:
+    """After moving the library (e.g. into a container with a different mount path) rewrite stored file paths."""
+    db = open_db(cfg)
+    old, new = args.old.rstrip("/"), args.new.rstrip("/")
+    with db:
+        n = db.execute("UPDATE tracks SET file_path = ? || substr(file_path, ?) WHERE file_path LIKE ? || '/%'",
+                       (new, len(old) + 1, old)).rowcount
+    missing = sum(1 for r in db.execute("SELECT file_path FROM tracks WHERE file_path IS NOT NULL") if not Path(r["file_path"]).exists())
+    print(f"rewrote {n} path(s); {missing} stored path(s) still don't exist on disk")
+    return 0 if missing == 0 else 1
+
+
+def cmd_retry(cfg, args) -> int:
+    db = open_db(cfg)
+    with db:
+        if args.id:
+            n = db.execute("UPDATE tracks SET status='PENDING', slsk_attempts=0, fallback_attempts=0, upgrade_attempts=0, yt_attempted=0, next_attempt_at=0 WHERE id=?", (args.id,)).rowcount
+        else:
+            n = db.execute("UPDATE tracks SET status='PENDING', slsk_attempts=0, fallback_attempts=0, yt_attempted=0, next_attempt_at=0 WHERE status='GAVE_UP'").rowcount
+    print(f"reopened {n} track(s)")
+    return 0
+
+
+def cmd_spotify_auth(cfg, args) -> int:
+    if not (cfg.source.client_id and cfg.source.client_secret):
+        sys.exit("set [source].client_id and client_secret first")
+    state = secrets.token_urlsafe(8)
+    url = "https://accounts.spotify.com/authorize?" + urllib.parse.urlencode({
+        "client_id": cfg.source.client_id, "response_type": "code", "redirect_uri": SPOTIFY_REDIRECT,
+        "scope": "playlist-read-private playlist-read-collaborative", "state": state})
+    print(f"1. In your Spotify dashboard app, add this exact Redirect URI:  {SPOTIFY_REDIRECT}")
+    print(f"2. Open this URL in a browser on any machine and approve:\n\n   {url}\n")
+    print("3. The browser will then fail to load http://127.0.0.1:8888/callback?... - that's expected.")
+    print("   Copy the FULL address from the address bar and paste it here.\n")
+    redirected = input("Pasted URL: ").strip()
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(redirected).query)
+    if q.get("state", [""])[0] != state or "code" not in q:
+        sys.exit(f"bad redirect URL (state mismatch or no code): {q.get('error')}")
+    body = urllib.parse.urlencode({"grant_type": "authorization_code", "code": q["code"][0], "redirect_uri": SPOTIFY_REDIRECT}).encode()
+    resp = _http_json("https://accounts.spotify.com/api/token",
+                      {"Authorization": f"Basic {_basic(cfg)}", "Content-Type": "application/x-www-form-urlencoded"}, body)
+    _write_secret(_token_path(cfg), json.dumps({"access_token": resp["access_token"], "refresh_token": resp["refresh_token"],
+                                                 "expires_at": time.time() + resp.get("expires_in", 3600)}))
+    print(f"saved {_token_path(cfg)} (mode 600). Run `doctor` to confirm.")
+    return 0
+
+
+def cmd_doctor(cfg, args) -> int:
+    ok = True
+
+    def check(name, cond, detail=""):
+        nonlocal ok
+        print(f"[{'ok' if cond else 'FAIL'}] {name} {detail}")
+        ok &= bool(cond)
+
+    check("library dir exists", cfg.paths.library.exists(), str(cfg.paths.library))
+    check("staging on same filesystem as library (atomic moves)",
+          cfg.paths.library.exists() and (cfg.paths.staging.parent.exists() and os.stat(cfg.paths.library).st_dev == os.stat(cfg.paths.staging.parent).st_dev))
+    sk = shutil.which(cfg.paths.sockseek) or (cfg.paths.sockseek if Path(cfg.paths.sockseek).exists() else None)
+    check("sockseek binary", sk, str(sk))
+    if sk:
+        r = subprocess.run([sk, "--version"], capture_output=True, text=True, timeout=30)
+        print(f"       version: {r.stdout.strip() or r.stderr.strip()}")
+    check("spotdl binary", shutil.which(cfg.paths.spotdl) or not cfg.fallback.enabled, str(shutil.which(cfg.paths.spotdl)))
+    check("ffmpeg (verification, loudness, transcode check)", shutil.which("ffmpeg") or not (cfg.verify.deep or cfg.loudness.enabled))
+    check("inbox folder", cfg.paths.inbox.exists() or True, f"{cfg.paths.inbox}  (created on first upload/drop)")
+    if cfg.source.type == "spotify":
+        try:
+            tr = fetch_spotify(cfg)
+            check("Spotify playlist readable", tr, f"{len(tr)} tracks")
+        except Exception as e:  # noqa: BLE001
+            check("Spotify playlist readable", False, str(e))
+    else:
+        try:
+            check("CSV readable", True, f"{len(fetch_csv(cfg))} tracks")
+        except Exception as e:  # noqa: BLE001
+            check("CSV readable", False, str(e))
+    return 0 if ok else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=os.environ.get("MUSICSYNC_CONFIG", "/etc/musicsync/config.toml"))
+    ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--now", type=float, help=argparse.SUPPRESS)       # testing: pretend it is this epoch time
+    sub = ap.add_subparsers(dest="cmd")
+    r = sub.add_parser("run", help="do a sync run (default)")
+    r.add_argument("--dry-run", action="store_true", help="show what is due and exit (may still register files you already have)")
+    r.add_argument("--skip-soulseek", action="store_true")
+    r.add_argument("--skip-fallback", action="store_true")
+    r.add_argument("--ignore-gap", action="store_true", help="ignore the spacing between attempts (burns retries!)")
+    sub.add_parser("status")
+    sub.add_parser("audit", help="list tracks that may not match the Spotify version, or lack art")
+    rt = sub.add_parser("retry", help="reopen tracks that GAVE_UP (or one --id)")
+    rt.add_argument("--id")
+    rb = sub.add_parser("rebase-paths", help="rewrite stored file paths after the library moved")
+    rb.add_argument("old")
+    rb.add_argument("new")
+    sub.add_parser("spotify-auth")
+    sub.add_parser("doctor")
+    args = ap.parse_args()
+    if args.cmd is None:                       # bare `musicsync.py` == `musicsync.py run`
+        args = ap.parse_args(sys.argv[1:] + ["run"])
+    cfg = load_config(args.config)
+    setup_logging(cfg, args.verbose)
+    return {"run": cmd_run, "status": cmd_status, "retry": cmd_retry, "spotify-auth": cmd_spotify_auth,
+            "doctor": cmd_doctor, "audit": cmd_audit,
+            "rebase-paths": cmd_rebase_paths}[args.cmd](cfg, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
