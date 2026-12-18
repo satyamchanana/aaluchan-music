@@ -176,6 +176,46 @@ def _env_overrides(merged: dict) -> None:
         merged[sec][key] = val
 
 
+def _apply_ui_settings(merged: dict) -> None:
+    """Apply optional overrides saved from the Web UI (/data/ui_settings.json)."""
+    state_dir = Path(merged["paths"].get("state_dir") or "/data")
+    sf = state_dir / "ui_settings.json"
+    if not sf.exists():
+        return
+    try:
+        data = json.loads(sf.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    pid = str(data.get("active_playlist_id") or "").strip()
+    if pid and re.match(r"^[A-Za-z0-9]{10,40}$", pid):
+        merged["source"]["playlist_id"] = pid
+    p = data.get("paths") or {}
+    if isinstance(p, dict):
+        for k in ("library", "playlist_file", "inbox"):
+            v = str(p.get(k) or "").strip()
+            if v:
+                merged["paths"][k] = v
+    f = data.get("features") or {}
+    if isinstance(f, dict):
+        if "fallback_enabled" in f:
+            merged["fallback"]["enabled"] = bool(f["fallback_enabled"])
+        if "youtube_enabled" in f:
+            merged["youtube"]["enabled"] = bool(f["youtube_enabled"])
+        if "lyrics_enabled" in f:
+            merged["lyrics"]["enabled"] = bool(f["lyrics_enabled"])
+        if "art_mb_fallback" in f:
+            merged["art"]["musicbrainz_fallback"] = bool(f["art_mb_fallback"])
+        if "loudness_enabled" in f:
+            merged["loudness"]["enabled"] = bool(f["loudness_enabled"])
+        if "soulseek_max_attempts" in f:
+            try:
+                merged["soulseek"]["max_attempts"] = max(0, min(10, int(f["soulseek_max_attempts"])))
+            except (TypeError, ValueError):
+                pass
+
+
 def load_config(path: str) -> SimpleNamespace:
     user = {}
     if Path(path).exists():
@@ -183,6 +223,7 @@ def load_config(path: str) -> SimpleNamespace:
             user = tomllib.load(f)
     merged = {sec: {**vals, **user.get(sec, {})} for sec, vals in DEFAULTS.items()}
     _env_overrides(merged)
+    _apply_ui_settings(merged)
     c = SimpleNamespace(**{k: SimpleNamespace(**v) for k, v in merged.items()})
     if not c.paths.library:
         sys.exit(f"config: [paths].library is required (config file: {path}, exists: {Path(path).exists()})")

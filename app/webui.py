@@ -33,7 +33,147 @@ CFG = None
 CONFIG_PATH = ""
 INDEX = HERE / "web" / "index.html"
 ID_RE = re.compile(r"^[A-Za-z0-9]{6,32}$")
+PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9]{10,40}$")
+SPOTIFY_URL_RE = re.compile(r"(?:open\.spotify\.com/playlist/|spotify:playlist:)([A-Za-z0-9]{10,40})")
 MAX_UPLOAD = 1_500_000_000
+
+
+def _ui_settings_path() -> Path:
+    return CFG.paths.state_dir / "ui_settings.json"
+
+
+def _extract_playlist_id(raw: str) -> str:
+    s = (raw or "").strip()
+    m = SPOTIFY_URL_RE.search(s)
+    if m:
+        return m.group(1)
+    return s if PLAYLIST_ID_RE.match(s) else ""
+
+
+def _safe_music_path(raw: str, music_root: Path) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    p = Path(s)
+    if not p.is_absolute():
+        p = music_root / p
+    resolved = p.resolve(strict=False)
+    root_res = music_root.resolve(strict=False)
+    if resolved != root_res and root_res not in resolved.parents:
+        raise ValueError(f"Path must be inside {root_res}")
+    return str(resolved)
+
+
+def get_ui_settings() -> dict:
+    sf = _ui_settings_path()
+    saved = {}
+    if sf.exists():
+        try:
+            saved = json.loads(sf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+    active_id = saved.get("active_playlist_id") or CFG.source.playlist_id or ""
+    playlists = saved.get("playlists") if isinstance(saved.get("playlists"), list) else []
+    if not playlists and CFG.source.playlist_id:
+        playlists = [{
+            "id": CFG.source.playlist_id,
+            "name": CFG.paths.playlist_file.stem.replace("_", " ") or CFG.paths.library.name.replace("_", " "),
+            "library": str(CFG.paths.library),
+            "playlist_file": str(CFG.paths.playlist_file),
+        }]
+    return {
+        "active_playlist_id": active_id,
+        "playlists": playlists,
+        "paths": {
+            "music_root": str(CFG.paths.library.parent if CFG.paths.library.parent != CFG.paths.library else CFG.paths.library),
+            "library": str(CFG.paths.library),
+            "playlist_file": str(CFG.paths.playlist_file),
+            "inbox": str(CFG.paths.inbox),
+        },
+        "features": {
+            "soulseek_max_attempts": int(CFG.soulseek.max_attempts),
+            "fallback_enabled": bool(CFG.fallback.enabled),
+            "youtube_enabled": bool(CFG.youtube.enabled),
+            "lyrics_enabled": bool(CFG.lyrics.enabled),
+            "art_mb_fallback": bool(CFG.art.musicbrainz_fallback),
+            "loudness_enabled": bool(CFG.loudness.enabled),
+        },
+    }
+
+
+def save_ui_settings(body: dict) -> dict:
+    global CFG
+    music_root = Path("/music") if Path("/music").exists() else CFG.paths.library.parent
+    cur = get_ui_settings()
+    playlists = []
+    seen = set()
+    raw_lists = body.get("playlists") if isinstance(body.get("playlists"), list) else cur["playlists"]
+    for item in raw_lists:
+        if not isinstance(item, dict):
+            continue
+        pid = _extract_playlist_id(str(item.get("id") or item.get("url") or ""))
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        name = (str(item.get("name") or "").strip() or f"Playlist {pid[:6]}")[:60]
+        lib = _safe_music_path(str(item.get("library") or f"/music/{ms.safe(name, 40)}"), music_root)
+        pf = _safe_music_path(str(item.get("playlist_file") or f"{lib}/{ms.safe(name, 40)}.m3u8"), music_root)
+        playlists.append({"id": pid, "name": name, "library": lib, "playlist_file": pf})
+
+    active_id = _extract_playlist_id(str(body.get("active_playlist_id") or cur["active_playlist_id"]))
+    if body.get("add_playlist") and isinstance(body["add_playlist"], dict):
+        ap = body["add_playlist"]
+        pid = _extract_playlist_id(str(ap.get("url") or ap.get("id") or ""))
+        if not pid:
+            raise ValueError("Invalid Spotify playlist URL or ID")
+        name = (str(ap.get("name") or "").strip() or f"Playlist {pid[:6]}")[:60]
+        lib = _safe_music_path(str(ap.get("library") or f"/music/{ms.safe(name, 40)}"), music_root)
+        pf = _safe_music_path(str(ap.get("playlist_file") or f"{lib}/{ms.safe(name, 40)}.m3u8"), music_root)
+        playlists = [p for p in playlists if p["id"] != pid]
+        playlists.append({"id": pid, "name": name, "library": lib, "playlist_file": pf})
+        if ap.get("activate", True):
+            active_id = pid
+            body.setdefault("paths", {})
+            body["paths"] = {**(body.get("paths") or {}), "library": lib, "playlist_file": pf}
+
+    if body.get("remove_playlist_id"):
+        rid = str(body["remove_playlist_id"])
+        playlists = [p for p in playlists if p["id"] != rid]
+        if active_id == rid:
+            active_id = playlists[0]["id"] if playlists else ""
+
+    raw_paths = body.get("paths") if isinstance(body.get("paths"), dict) else {}
+    # If switching to a saved playlist and paths weren't explicitly overridden, apply that playlist's saved paths.
+    active_entry = next((p for p in playlists if p["id"] == active_id), None)
+    if body.get("switch_playlist_id"):
+        sid = _extract_playlist_id(str(body["switch_playlist_id"]))
+        entry = next((p for p in playlists if p["id"] == sid), None)
+        if not entry:
+            raise ValueError("Playlist not found")
+        active_id = sid
+        active_entry = entry
+        raw_paths = {**raw_paths, "library": entry["library"], "playlist_file": entry["playlist_file"]}
+
+    paths = {
+        "library": _safe_music_path(str(raw_paths.get("library") or (active_entry["library"] if active_entry else cur["paths"]["library"])), music_root),
+        "playlist_file": _safe_music_path(str(raw_paths.get("playlist_file") or (active_entry["playlist_file"] if active_entry else cur["paths"]["playlist_file"])), music_root),
+        "inbox": _safe_music_path(str(raw_paths.get("inbox") or cur["paths"]["inbox"]), music_root),
+    }
+
+    rf = body.get("features") if isinstance(body.get("features"), dict) else {}
+    features = {
+        "soulseek_max_attempts": max(0, min(10, int(rf.get("soulseek_max_attempts", cur["features"]["soulseek_max_attempts"])))),
+        "fallback_enabled": bool(rf.get("fallback_enabled", cur["features"]["fallback_enabled"])),
+        "youtube_enabled": bool(rf.get("youtube_enabled", cur["features"]["youtube_enabled"])),
+        "lyrics_enabled": bool(rf.get("lyrics_enabled", cur["features"]["lyrics_enabled"])),
+        "art_mb_fallback": bool(rf.get("art_mb_fallback", cur["features"]["art_mb_fallback"])),
+        "loudness_enabled": bool(rf.get("loudness_enabled", cur["features"]["loudness_enabled"])),
+    }
+
+    saved = {"active_playlist_id": active_id, "playlists": playlists, "paths": paths, "features": features}
+    ms.atomic_write(_ui_settings_path(), json.dumps(saved, indent=2))
+    CFG = ms.load_config(CONFIG_PATH)
+    return get_ui_settings()
 CSP = ("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
        "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
@@ -288,6 +428,8 @@ class Handler(BaseHTTPRequestHandler):
                     out[label] = [{"name": p.name, "mb": round(p.stat().st_size / 1e6, 1)} for p in sorted(d.iterdir())
                                   if p.is_file() and not p.name.startswith(".")] if d.exists() else []
                 self._json(out)
+            elif u.path == "/api/settings":
+                self._json(get_ui_settings())
             else:
                 self._send(404, b"not found", "text/plain")
         except Exception as e:  # noqa: BLE001
@@ -322,6 +464,11 @@ class Handler(BaseHTTPRequestHandler):
                         self._json({"error": "bad id"}, 400)
                         return
                 self._json({"reopened": k})
+            elif u.path == "/api/settings":
+                try:
+                    self._json(save_ui_settings(body))
+                except ValueError as ve:
+                    self._json({"error": str(ve)}, 400)
             else:
                 self._json({"error": "not found"}, 404)
         except Exception as e:  # noqa: BLE001
