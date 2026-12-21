@@ -71,6 +71,7 @@ DEFAULTS = {
         "length_tol": 3, "run_timeout_minutes": 600,
         "concurrent_jobs": 2, "concurrent_searches": 1,
         "search_timeout_ms": 20000,               # 5s default hangs up before peers reply!
+        "connect_timeout_ms": 30000,              # generous login timeout for high-latency links
         "use_daemon": True, "daemon_port": 5030,  # persistent connection for the batch
         "extra_args": ["--remove-ft"],
     },
@@ -766,7 +767,8 @@ def soulseek_stage(cfg, db, batch: list, now: float, hires_mode: bool = False) -
         port = int(cfg.soulseek.daemon_port)
         remote_url = f"http://127.0.0.1:{port}"
         if not _port_open("127.0.0.1", port):
-            d_cmd = [cfg.paths.sockseek, "daemon", "--server-ip", "127.0.0.1", "--server-port", str(port)]
+            d_cmd = [cfg.paths.sockseek, "daemon", "--server-ip", "127.0.0.1", "--server-port", str(port),
+                     "--connect-timeout", str(cfg.soulseek.connect_timeout_ms)]
             if conf:
                 d_cmd += ["--config", str(conf)]
             d_log = open(logs / f"sockseek-daemon-{ts}.log", "wb")
@@ -797,6 +799,7 @@ def soulseek_stage(cfg, db, batch: list, now: float, hires_mode: bool = False) -
     cmd += [str(csv_path), "-o", str(run_dir / "dl"),
             "--format", "flac",                                    # HARD requirement (pref-format would fall back to mp3)
             "--length-tol", str(cfg.soulseek.length_tol),
+            "--connect-timeout", str(cfg.soulseek.connect_timeout_ms),
             "--search-timeout", str(cfg.soulseek.search_timeout_ms),
             "--concurrent-jobs", str(cfg.soulseek.concurrent_jobs),
             "--concurrent-searches", str(cfg.soulseek.concurrent_searches),
