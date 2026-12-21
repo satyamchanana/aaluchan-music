@@ -92,6 +92,10 @@ def main() -> int:
     overdue = now - max(last_done, last_started) > sc.catch_up_hours * 3600
     next_at = now + sc.catch_up_delay_s if overdue else next_after(now, sc.time, sc.jitter_minutes)
     write_schedule(next_at)
+    log.info("startup: web=%s:%s (password %s) | source=%s (%s) | library=%s | soulseek=%s",
+             cfg.web.host, cfg.web.port, "set" if cfg.web.password else "EMPTY",
+             cfg.source.type, cfg.source.playlist_id or cfg.source.csv_path or "-",
+             cfg.paths.library, "configured" if (cfg.soulseek.username and cfg.soulseek.password) else "EMPTY")
     log.info("scheduler: nightly at %s (TZ=%s); %s; next run %s", sc.time, os.environ.get("TZ", "UTC"),
              "overdue -> catching up soon" if overdue else "up to date",
              dt.datetime.fromtimestamp(next_at).strftime("%Y-%m-%d %H:%M"))
@@ -129,4 +133,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:  # noqa: BLE001
+        log.exception("supervisor crashed")
+        sys.exit(1)

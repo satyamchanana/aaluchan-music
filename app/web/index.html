@@ -414,7 +414,8 @@ pre.log{
       <div class="logbar">
         <div class="seg" role="group" aria-label="Log source">
           <button type="button" data-logkind="main" aria-pressed="true">Sync log</button>
-          <button type="button" data-logkind="sockseek" aria-pressed="false">Soulseek live log</button>
+          <button type="button" data-logkind="sockseek" aria-pressed="false">Soulseek live</button>
+          <button type="button" data-logkind="daemon" aria-pressed="false">Daemon</button>
         </div>
         <div class="actions">
           <span class="meta" id="logwhen"></span>
@@ -712,7 +713,7 @@ async function loadLog() {
   try {
     const t = await (await api(`/api/log?kind=${encodeURIComponent(logKind)}`)).text();
     const el = $('#log');
-    el.textContent = t || (logKind === 'sockseek' ? 'No Soulseek batch log yet.' : 'No activity yet.');
+    el.textContent = t || (logKind === 'sockseek' ? 'No Soulseek batch log yet.' : logKind === 'daemon' ? 'No daemon log yet.' : 'No activity yet.');
     el.scrollTop = el.scrollHeight;
     $('#logwhen').textContent = 'Updated ' + new Date().toLocaleTimeString();
   } catch (_) { $('#log').textContent = 'Could not load the activity log.'; }

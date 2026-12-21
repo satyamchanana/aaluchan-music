@@ -217,11 +217,14 @@ def start_run(quick: bool) -> str:
     return "started"
 
 
-def _latest_sockseek_log() -> Path | None:
+def _latest_sockseek_log(daemon: bool = False) -> Path | None:
     logs = CFG.paths.state_dir / "logs"
     if not logs.exists():
         return None
-    files = [p for p in logs.glob("sockseek-*.log") if "daemon" not in p.name and p.is_file()]
+    if daemon:
+        files = [p for p in logs.glob("sockseek-daemon-*.log") if p.is_file()]
+    else:
+        files = [p for p in logs.glob("sockseek-*.log") if "daemon" not in p.name and p.is_file()]
     return max(files, key=lambda p: p.stat().st_mtime) if files else None
 
 
@@ -436,7 +439,9 @@ class Handler(BaseHTTPRequestHandler):
                 q = parse_qs(u.query)
                 kind = (q.get("kind") or ["main"])[0]
                 if kind == "sockseek":
-                    lf = _latest_sockseek_log()
+                    lf = _latest_sockseek_log(daemon=False)
+                elif kind == "daemon":
+                    lf = _latest_sockseek_log(daemon=True)
                 else:
                     lf = CFG.paths.state_dir / "musicsync.log"
                 text = ""

@@ -293,21 +293,35 @@ def atomic_move(src: Path, dst: Path) -> None:
         src.unlink()
 
 
-def run_cmd(cmd: list[str], logfile: Path, timeout: float, cwd: Path | None = None) -> tuple[int | None, bool]:
-    """Run cmd, stream output to logfile. Returns (exit_code, timed_out). Kills the whole process group on timeout."""
+def run_cmd(cmd: list[str], logfile: Path, timeout: float, cwd: Path | None = None,
+            on_tick=None, tick_interval_s: float = 60.0) -> tuple[int | None, bool]:
+    """Run cmd, stream output to logfile. Returns (exit_code, timed_out). Kills the whole process group on timeout.
+    Optional on_tick() runs roughly every tick_interval_s while the child is alive (used for live heartbeats)."""
     with open(logfile, "wb") as out:
         p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                              cwd=str(cwd) if cwd else None, start_new_session=True)
-        try:
-            return p.wait(timeout=timeout), False
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGTERM)
-            try:
-                p.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGKILL)
-                p.wait()
-            return None, True
+        deadline = time.monotonic() + timeout
+        next_tick = time.monotonic() + tick_interval_s
+        while True:
+            rc = p.poll()
+            if rc is not None:
+                return rc, False
+            now_m = time.monotonic()
+            if now_m >= deadline:
+                os.killpg(p.pid, signal.SIGTERM)
+                try:
+                    p.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+                return None, True
+            if on_tick is not None and now_m >= next_tick:
+                try:
+                    on_tick()
+                except Exception:  # noqa: BLE001
+                    pass
+                next_tick = now_m + tick_interval_s
+            time.sleep(min(2.0, max(0.1, deadline - now_m)))
 
 
 # --------------------------------------------------------------------------- database
@@ -796,8 +810,37 @@ def soulseek_stage(cfg, db, batch: list, now: float, hires_mode: bool = False) -
     tag = "hires" if hires_mode else "soulseek"
     log.info("[%s] %d tracks -> sockseek%s (timeout %dms, log: %s)",
              tag, len(batch), f" daemon {remote_url}" if remote_url else "", cfg.soulseek.search_timeout_ms, logfile)
+    started_m = time.monotonic()
+    hb_state = {"pos": 0, "succ": 0, "fail": 0, "tot": len(batch)}
+
+    def _heartbeat() -> None:
+        if not logfile.exists():
+            return
+        st = logfile.stat()
+        with open(logfile, "rb") as f:
+            if st.st_size > hb_state["pos"]:
+                f.seek(hb_state["pos"])
+                chunk = f.read().decode("utf-8", "replace")
+                hb_state["succ"] += len(re.findall(r"SongJob:\s+succeeded:", chunk))
+                hb_state["fail"] += len(re.findall(r"SongJob:\s+failed\b", chunk))
+                hb_state["pos"] = st.st_size
+            f.seek(max(0, st.st_size - 16_384))
+            tail_lines = f.read().decode("utf-8", "replace").splitlines()[-30:]
+        cur = ""
+        for ln in reversed(tail_lines):
+            m = re.search(r"SongJob:\s+(downloading|searching):\s+([^:]+)", ln)
+            if m:
+                cur = f" | {m.group(1)}: {m.group(2).strip()[:64]}"
+                break
+        done = hb_state["succ"] + hb_state["fail"]
+        pct = int(round(done / max(1, hb_state["tot"]) * 100))
+        elapsed = int((time.monotonic() - started_m) / 60)
+        log.info("[%s] progress: %d ok | %d missed | %d/%d (%d%%) | %dm elapsed%s",
+                 tag, hb_state["succ"], hb_state["fail"], done, hb_state["tot"], pct, elapsed, cur)
+
     try:
-        code, timed_out = run_cmd(cmd, logfile, cfg.soulseek.run_timeout_minutes * 60)
+        code, timed_out = run_cmd(cmd, logfile, cfg.soulseek.run_timeout_minutes * 60,
+                                  on_tick=_heartbeat, tick_interval_s=60.0)
     finally:
         if daemon_proc is not None and daemon_proc.poll() is None:
             try:
@@ -1465,9 +1508,21 @@ def cmd_run(cfg, args) -> int:
         log.warning("another musicsync run is still in progress - exiting")
         return 0
     now = args.now or time.time()
+    run_t0 = time.monotonic()
     db = open_db(cfg)
     errors = 0
-    log.info("=== musicsync run start ===")
+    log.info("=== musicsync run start (playlist=%s, library=%s) ===", cfg.source.playlist_id or cfg.source.csv_path, cfg.paths.library)
+    try:
+        return _execute_run(cfg, db, args, now, run_t0)
+    except Exception:  # noqa: BLE001
+        log.exception("fatal error during sync run")
+        return 1
+    finally:
+        db.close()
+
+
+def _execute_run(cfg, db, args, now: float, run_t0: float) -> int:
+    errors = 0
     if cfg.paths.staging.exists():                      # leftovers from a crashed run
         for leftover in cfg.paths.staging.iterdir():
             if leftover.is_dir():
@@ -1556,8 +1611,13 @@ def cmd_run(cfg, args) -> int:
 
     s = write_outputs(cfg, db)
     _prune_replaced(cfg, now)
-    log.info("=== done: %d/%d tracks in playlist file | %s | %d missing (see %s) ===",
-             s["in_m3u"], s["playlist_tracks"], s["by_status"], s["missing"], cfg.paths.state_dir / "missing.tsv")
+    bits = dict(db.execute(
+        "SELECT COALESCE(bit_depth, 0), COUNT(*) FROM tracks WHERE in_playlist=1 AND status='COMPLETE_FLAC' GROUP BY 1"
+    ).fetchall())
+    elapsed_m = (time.monotonic() - run_t0) / 60.0
+    log.info("=== run report (%.1f min): %d/%d in playlist | status=%s | flac_bits=%s | lyrics=%s | no_art=%d | flagged=%d | errors=%d | missing=%d (%s) ===",
+             elapsed_m, s["in_m3u"], s["playlist_tracks"], s["by_status"], bits, s.get("lyrics", {}),
+             s["no_art"], s["flagged"], errors, s["missing"], cfg.paths.state_dir / "missing.tsv")
     return 1 if errors else 0
 
 
