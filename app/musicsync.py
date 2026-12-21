@@ -67,12 +67,12 @@ DEFAULTS = {
     "source": {"type": "spotify", "playlist_id": "", "client_id": "", "client_secret": "", "csv_path": ""},
     "soulseek": {
         "username": "", "password": "",           # leave empty to use your existing sockseek.conf
-        "max_attempts": 3, "min_gap_hours": 20, "max_tracks_per_run": 300,
-        "length_tol": 3, "run_timeout_minutes": 300,
+        "max_attempts": 3, "min_gap_hours": 20, "max_tracks_per_run": 1000,
+        "length_tol": 3, "run_timeout_minutes": 600,
         "concurrent_jobs": 2, "concurrent_searches": 1,
         "search_timeout_ms": 20000,               # 5s default hangs up before peers reply!
         "use_daemon": True, "daemon_port": 5030,  # persistent connection for the batch
-        "extra_args": ["--remove-ft"],
+        "extra_args": ["--remove-ft", "--pref-min-bitdepth", "24", "--pref-max-samplerate", "192000"],
     },
     "fallback": {
         "enabled": True, "format": "m4a", "audio": ["youtube-music", "youtube"],
@@ -86,8 +86,8 @@ DEFAULTS = {
     "verify": {"length_tol": 3, "suspect_delta": 1.5, "deep": True,
                "transcode_check": "warn", "transcode_drop_db": 35.0},   # transcode_check: off | warn | reject
     "art": {"enabled": True, "folder_cover": True, "musicbrainz_fallback": True, "timeout_s": 20, "max_tries": 5},
-    "loudness": {"enabled": True, "target_lufs": -18.0, "max_per_run": 400},
-    "lyrics": {"enabled": True, "max_per_run": 40, "throttle_s": 0.5},
+    "loudness": {"enabled": True, "target_lufs": -18.0, "max_per_run": 1000},
+    "lyrics": {"enabled": True, "max_per_run": 1000, "throttle_s": 0.5},
     "web": {"host": "127.0.0.1", "port": 8686, "password": ""},
     "schedule": {"time": "03:30", "jitter_minutes": 10, "catch_up_hours": 26, "catch_up_delay_s": 60},
 }
