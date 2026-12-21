@@ -40,6 +40,13 @@ max_diff_s = 8.0
 enabled      = true         # lossy backup copies keep looking for a FLAC
 every_days   = 14
 
+[hires_upgrade]
+enabled          = true     # check existing 16-bit FLACs for real 24-bit upgrades without deleting them
+target_bit_depth = 24
+max_attempts     = 3        # take off the list after 3 runs if no higher copy is found
+every_days       = 7
+max_per_run      = 40
+
 [verify]
 length_tol        = 3
 suspect_delta     = 1.5

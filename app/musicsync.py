@@ -83,6 +83,7 @@ DEFAULTS = {
         "enabled": True, "format": "m4a", "max_diff_s": 8.0, "per_track_timeout_s": 300,
     },
     "upgrade": {"enabled": True, "every_days": 14, "max_attempts": 6},
+    "hires_upgrade": {"enabled": True, "target_bit_depth": 24, "max_attempts": 3, "every_days": 7, "max_per_run": 40},
     "verify": {"length_tol": 3, "suspect_delta": 1.5, "deep": True,
                "transcode_check": "warn", "transcode_drop_db": 35.0},   # transcode_check: off | warn | reject
     "art": {"enabled": True, "folder_cover": True, "musicbrainz_fallback": True, "timeout_s": 20, "max_tries": 5},
@@ -140,6 +141,8 @@ NEW_COLUMNS = {
     "bitrate_kbps": "INTEGER", "sample_rate": "INTEGER", "bit_depth": "INTEGER",
     "duration_delta": "REAL", "flags": "TEXT",
     "yt_attempted": "INTEGER NOT NULL DEFAULT 0",
+    "hires_attempts": "INTEGER NOT NULL DEFAULT 0",
+    "hires_done": "INTEGER NOT NULL DEFAULT 0",
 }
 
 
@@ -209,6 +212,8 @@ def _apply_ui_settings(merged: dict) -> None:
             merged["art"]["musicbrainz_fallback"] = bool(f["art_mb_fallback"])
         if "loudness_enabled" in f:
             merged["loudness"]["enabled"] = bool(f["loudness_enabled"])
+        if "hires_upgrade_enabled" in f:
+            merged["hires_upgrade"]["enabled"] = bool(f["hires_upgrade_enabled"])
         if "soulseek_max_attempts" in f:
             try:
                 merged["soulseek"]["max_attempts"] = max(0, min(10, int(f["soulseek_max_attempts"])))
@@ -316,6 +321,8 @@ def open_db(cfg) -> sqlite3.Connection:
     for col, decl in NEW_COLUMNS.items():           # in-place upgrade of a v1 database
         if col not in have:
             db.execute(f"ALTER TABLE tracks ADD COLUMN {col} {decl}")
+    db.execute("UPDATE tracks SET hires_done=1 WHERE status='COMPLETE_FLAC' AND COALESCE(bit_depth,0) >= ? AND hires_done=0",
+               (cfg.hires_upgrade.target_bit_depth,))
     db.commit()
     return db
 
@@ -609,14 +616,15 @@ def final_path(cfg, db, t, ext: str) -> Path:
 
 
 def mark_complete(db, cfg, tid: str, path: Path, v: Verdict, source: str, now: float) -> None:
+    hires_done = 1 if (v.lossless and v.bit_depth >= cfg.hires_upgrade.target_bit_depth) else 0
     with db:
         db.execute(
             """UPDATE tracks SET status=?, file_path=?, codec=?, source=?, verified_at=?, last_reason=NULL, next_attempt_at=?,
                  sample_rate=?, bit_depth=?, bitrate_kbps=?, duration_delta=?, flags=?, art_state=NULL, art_tries=0,
-                 rg_done=0, lufs=NULL WHERE id=?""",
+                 rg_done=0, lufs=NULL, hires_done=? WHERE id=?""",
             ("COMPLETE_FLAC" if v.lossless else "COMPLETE_LOSSY", str(path), v.codec, source, now,
              0 if v.lossless else now + cfg.upgrade.every_days * 86400,
-             v.sample_rate, v.bit_depth, v.bitrate_kbps, round(v.delta, 2), v.flags or None, tid))
+             v.sample_rate, v.bit_depth, v.bitrate_kbps, round(v.delta, 2), v.flags or None, hires_done, tid))
 
 
 def install(cfg, db, t, staged: Path, v: Verdict, source: str, now: float) -> Path:
@@ -690,8 +698,10 @@ def _port_open(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
-def soulseek_stage(cfg, db, batch: list, now: float) -> bool:
-    """Returns False if the run looked like an infrastructure failure (no attempts were consumed)."""
+def soulseek_stage(cfg, db, batch: list, now: float, hires_mode: bool = False) -> bool:
+    """Returns False if the run looked like an infrastructure failure (no attempts were consumed).
+    When hires_mode=True, only requests >= target_bit_depth FLACs and replaces existing 16-bit files
+    only if a strictly better, non-transcoded copy is verified. Leaves tracks alone after max_attempts."""
     ts = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
     run_dir = cfg.paths.staging / f"slsk-{ts}"
     shutil.rmtree(run_dir, ignore_errors=True)
@@ -757,10 +767,13 @@ def soulseek_stage(cfg, db, batch: list, now: float) -> bool:
             "--name-format", "{snum}__{slsk-filename}",            # row number -> unambiguous track mapping
             "--invalid-replace-str", "_", "--no-progress",
             "--index-path", str(run_dir / "sockseek-index.csv")]
+    if hires_mode:
+        cmd += ["--min-bitdepth", str(cfg.hires_upgrade.target_bit_depth)]
     cmd += list(cfg.soulseek.extra_args)
 
-    log.info("[soulseek] %d tracks -> sockseek%s (timeout %dms, log: %s)",
-             len(batch), f" daemon {remote_url}" if remote_url else "", cfg.soulseek.search_timeout_ms, logfile)
+    tag = "hires" if hires_mode else "soulseek"
+    log.info("[%s] %d tracks -> sockseek%s (timeout %dms, log: %s)",
+             tag, len(batch), f" daemon {remote_url}" if remote_url else "", cfg.soulseek.search_timeout_ms, logfile)
     try:
         code, timed_out = run_cmd(cmd, logfile, cfg.soulseek.run_timeout_minutes * 60)
     finally:
@@ -794,6 +807,40 @@ def soulseek_stage(cfg, db, batch: list, now: float) -> bool:
         upgrading = t["status"] == "COMPLETE_LOSSY"
         label = f"{t['artist']} - {t['title']}"
         reason = None
+        if hires_mode:
+            old_q = (int(t["bit_depth"] or 0), int(t["sample_rate"] or 0))
+            if idx in found:
+                p, peer_stem = found[idx]
+                v = verify_file(p, t, cfg, require_flac=True, peer_stem=peer_stem)
+                new_q = (int(v.bit_depth or 0), int(v.sample_rate or 0))
+                if v.ok and "suspect_transcode" not in (v.flags or "") and new_q > old_q:
+                    try:
+                        install(cfg, db, t, p, v, "soulseek", now)
+                        got += 1
+                        log.info("  UPG  FLAC  %s  (%db/%dkHz -> %db/%dkHz)", label,
+                                 old_q[0], old_q[1] // 1000, new_q[0], new_q[1] // 1000)
+                        done = 1 if new_q[0] >= cfg.hires_upgrade.target_bit_depth else 0
+                        with db:
+                            db.execute("UPDATE tracks SET hires_attempts=hires_attempts+1, hires_done=?, last_attempt_at=? WHERE id=?",
+                                       (done, now, t["id"]))
+                        continue
+                    except OSError as e:
+                        log.error("  ERROR      %s  (%s)", label, e)
+                else:
+                    why = v.reason if not v.ok else ("suspect transcode" if "suspect_transcode" in (v.flags or "") else "not higher quality")
+                    log.info("  KEEP       %s  (%s)", label, why)
+            else:
+                log.info("  KEEP       %s  (no %d-bit copy found)", label, cfg.hires_upgrade.target_bit_depth)
+            if ran_ok:
+                n = int(t["hires_attempts"] or 0) + 1
+                done = 1 if n >= cfg.hires_upgrade.max_attempts else 0
+                nxt = 0 if done else now + cfg.hires_upgrade.every_days * 86400
+                with db:
+                    db.execute("UPDATE tracks SET hires_attempts=?, hires_done=?, next_attempt_at=?, last_attempt_at=? WHERE id=?",
+                               (n, done, nxt, now, t["id"]))
+                if done:
+                    log.info("  DONE       %s  (checked %d/%d runs - taken off hi-res list)", label, n, cfg.hires_upgrade.max_attempts)
+            continue
         if idx in found:
             p, peer_stem = found[idx]
             v = verify_file(p, t, cfg, require_flac=True, peer_stem=peer_stem)
@@ -833,7 +880,7 @@ def soulseek_stage(cfg, db, batch: list, now: float) -> bool:
                 db.execute("""UPDATE tracks SET slsk_attempts=slsk_attempts+1, last_attempt_at=?, last_reason=?,
                               next_attempt_at=? WHERE id=?""",
                            (now, reason, now + cfg.soulseek.min_gap_hours * 3600, t["id"]))
-    log.info("[soulseek] got %d/%d FLAC this run", got, len(batch))
+    log.info("[%s] got %d/%d FLAC this run", tag, got, len(batch))
     shutil.rmtree(run_dir, ignore_errors=True)
     for old in sorted(logs.glob("sockseek-*.log"))[:-14]:
         old.unlink()
@@ -1389,11 +1436,21 @@ def cmd_run(cfg, args) -> int:
         """SELECT * FROM tracks WHERE in_playlist=1 AND status='PENDING' AND yt_attempted=0
               AND slsk_attempts >= :max AND fallback_attempts >= :fmax ORDER BY position""",
         {"max": cfg.soulseek.max_attempts, "fmax": cfg.fallback.max_attempts}).fetchall() if cfg.youtube.enabled else []
-    log.info("due now: %d for Soulseek, %d for spotdl fallback, %d for YouTube recovery", len(soulseek_due), len(fallback_due), len(yt_due))
+    hires_due = db.execute(
+        f"""SELECT * FROM tracks WHERE in_playlist=1 AND status='COMPLETE_FLAC'
+              AND COALESCE(bit_depth, 0) < :tb AND hires_done=0 AND hires_attempts < :hmax
+              AND {gap_ok} ORDER BY hires_attempts, position LIMIT :hlim""",
+        {"now": now, "tb": cfg.hires_upgrade.target_bit_depth, "hmax": cfg.hires_upgrade.max_attempts,
+         "hlim": cfg.hires_upgrade.max_per_run}).fetchall() if cfg.hires_upgrade.enabled else []
+    log.info("due now: %d for Soulseek, %d for hi-res upgrade, %d for spotdl fallback, %d for YouTube recovery",
+             len(soulseek_due), len(hires_due), len(fallback_due), len(yt_due))
 
     if args.dry_run:
         for t in soulseek_due:
             log.info("  [dry-run] soulseek  %s - %s (attempt %d)", t["artist"], t["title"], t["slsk_attempts"] + 1)
+        for t in hires_due:
+            log.info("  [dry-run] hires     %s - %s (currently %db, check %d/%d)",
+                     t["artist"], t["title"], t["bit_depth"] or 16, (t["hires_attempts"] or 0) + 1, cfg.hires_upgrade.max_attempts)
         for t in fallback_due:
             log.info("  [dry-run] spotdl    %s - %s", t["artist"], t["title"])
         for t in yt_due:
@@ -1408,6 +1465,9 @@ def cmd_run(cfg, args) -> int:
             errors += 1
         # tracks that just used their last Soulseek attempt can go to fallback in the same run only
         # if they were already past the gap; otherwise they wait for tomorrow (by design).
+    if hires_due and not args.skip_soulseek:
+        if not soulseek_stage(cfg, db, hires_due, now, hires_mode=True):
+            errors += 1
     if fallback_due and not args.skip_fallback:
         if not fallback_stage(cfg, db, fallback_due, now):
             errors += 1
@@ -1437,6 +1497,11 @@ def cmd_run(cfg, args) -> int:
 def cmd_status(cfg, args) -> int:
     db = open_db(cfg)
     print("by status:", dict(db.execute("SELECT status, COUNT(*) FROM tracks WHERE in_playlist=1 GROUP BY status").fetchall()))
+    hires_q = db.execute(
+        "SELECT COUNT(*) FROM tracks WHERE in_playlist=1 AND status='COMPLETE_FLAC' AND COALESCE(bit_depth,0) < ? AND hires_done=0 AND hires_attempts < ?",
+        (cfg.hires_upgrade.target_bit_depth, cfg.hires_upgrade.max_attempts),
+    ).fetchone()[0]
+    print("hi-res upgrade queue:", hires_q, f"(checking for {cfg.hires_upgrade.target_bit_depth}-bit, max {cfg.hires_upgrade.max_attempts} runs)")
     print("lyrics:", dict(db.execute(
         "SELECT tl.status, COUNT(*) FROM track_lyrics tl JOIN tracks t ON t.id=tl.track_id WHERE t.in_playlist=1 GROUP BY tl.status"
     ).fetchall()))
@@ -1486,6 +1551,17 @@ def cmd_rebase_paths(cfg, args) -> int:
     missing = sum(1 for r in db.execute("SELECT file_path FROM tracks WHERE file_path IS NOT NULL") if not Path(r["file_path"]).exists())
     print(f"rewrote {n} path(s); {missing} stored path(s) still don't exist on disk")
     return 0 if missing == 0 else 1
+
+
+def cmd_hires_reset(cfg, args) -> int:
+    db = open_db(cfg)
+    with db:
+        n = db.execute(
+            "UPDATE tracks SET hires_attempts=0, hires_done=0, next_attempt_at=0 WHERE in_playlist=1 AND status='COMPLETE_FLAC' AND COALESCE(bit_depth,0) < ?",
+            (cfg.hires_upgrade.target_bit_depth,),
+        ).rowcount
+    print(f"re-opened {n} 16-bit FLAC track(s) for {cfg.hires_upgrade.target_bit_depth}-bit upgrade checks")
+    return 0
 
 
 def cmd_retry(cfg, args) -> int:
@@ -1585,6 +1661,7 @@ def main() -> int:
     rb.add_argument("old")
     rb.add_argument("new")
     sub.add_parser("spotify-auth")
+    sub.add_parser("hires-reset", help="re-open 16-bit FLAC tracks for 24-bit upgrade checks")
     sub.add_parser("doctor")
     args = ap.parse_args()
     if args.cmd is None:                       # bare `musicsync.py` == `musicsync.py run`
@@ -1592,7 +1669,7 @@ def main() -> int:
     cfg = load_config(args.config)
     setup_logging(cfg, args.verbose)
     return {"run": cmd_run, "status": cmd_status, "retry": cmd_retry, "spotify-auth": cmd_spotify_auth,
-            "doctor": cmd_doctor, "audit": cmd_audit,
+            "doctor": cmd_doctor, "audit": cmd_audit, "hires-reset": cmd_hires_reset,
             "rebase-paths": cmd_rebase_paths}[args.cmd](cfg, args)
 
 

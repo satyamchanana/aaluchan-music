@@ -392,8 +392,12 @@ pre.log{
         <label class="toggle"><span>LRCLIB synced lyrics</span><input type="checkbox" id="tg-lrc"></label>
         <label class="toggle"><span>MusicBrainz art fallback</span><input type="checkbox" id="tg-mb"></label>
         <label class="toggle"><span>ReplayGain loudness</span><input type="checkbox" id="tg-rg"></label>
+        <label class="toggle"><span>24-bit hi-res upgrades</span><input type="checkbox" id="tg-hr"></label>
       </div>
-      <div class="actions"><button class="btn" id="cfg-save-btn" type="button">Save paths &amp; settings</button></div>
+      <div class="actions">
+        <button class="btn" id="cfg-save-btn" type="button">Save paths &amp; settings</button>
+        <button class="btn ghost sm" id="hr-reset-btn" type="button">Re-check 16-bit queue</button>
+      </div>
     </div>
   </section>
 
@@ -514,6 +518,13 @@ function factsFor(t) {
   if (t.lufs != null) add('Loudness', `${t.lufs.toFixed(1)} LUFS`);
   add('Artwork', {embedded: 'Embedded', none: 'None found', failed: 'Failed'}[t.art_state] || '');
   add('Lyrics', {VERIFIED: 'Synced (.lrc)', NOT_FOUND: 'Not found on LRCLIB', NO_SYNCED: 'No synced lyrics', RETRY: 'Will retry'}[t.lyrics_status] || '');
+  if (kind(t) === 'lossless') {
+    const tb = (S.limits && S.limits.hires_bit_depth) || 24, hm = (S.limits && S.limits.hires_attempts) || 3;
+    const hr = (t.bit_depth || 0) >= tb ? `${t.bit_depth}-bit ✓`
+             : t.hires_done ? `Kept ${t.bit_depth || 16}-bit (${t.hires_attempts || 0}/${hm} checked)`
+             : `Checking for ${tb}-bit (${t.hires_attempts || 0}/${hm})`;
+    add('Hi-res', hr);
+  }
   if (kind(t) === 'wait' || kind(t) === 'gone') add('Tries', `${t.slsk_attempts} Soulseek · ${t.fallback_attempts} backup`);
   return rows.join('');
 }
@@ -578,10 +589,10 @@ function render() {
   const pr = S.progress, pEl = $('#prog');
   if (S.running && pr) {
     pEl.hidden = false;
-    const labels = {soulseek: 'Soulseek FLAC batch', spotdl: 'spotdl backup', youtube: 'YouTube recovery',
+    const labels = {soulseek: 'Soulseek FLAC batch', hires: '24-bit hi-res upgrade check', spotdl: 'spotdl backup', youtube: 'YouTube recovery',
                     art: 'Fetching album art', loudness: 'Tagging ReplayGain', lyrics: 'Syncing lyrics', starting: 'Starting sync…'};
     $('#prog-title').textContent = labels[pr.stage] || 'Syncing…';
-    if (pr.stage === 'soulseek' && pr.total) {
+    if ((pr.stage === 'soulseek' || pr.stage === 'hires') && pr.total) {
       const done = pr.succeeded + pr.failed;
       const pct = Math.min(100, Math.round(done / pr.total * 100));
       $('#prog-counts').textContent = `${pr.succeeded} FLAC · ${pr.failed} missed · ${done} / ${pr.total} (${pct}%)`;
@@ -638,6 +649,7 @@ function renderPlaylists() {
   $('#tg-lrc').checked = !!CFG_UI.features.lyrics_enabled;
   $('#tg-mb').checked = !!CFG_UI.features.art_mb_fallback;
   $('#tg-rg').checked = !!CFG_UI.features.loudness_enabled;
+  $('#tg-hr').checked = CFG_UI.features.hires_upgrade_enabled !== false;
 }
 
 async function api(path, opts = {}) {
@@ -785,12 +797,15 @@ document.addEventListener('click', async e => {
           lyrics_enabled: $('#tg-lrc').checked,
           art_mb_fallback: $('#tg-mb').checked,
           loudness_enabled: $('#tg-rg').checked,
+          hires_upgrade_enabled: $('#tg-hr').checked,
         },
       };
       CFG_UI = await (await api('/api/settings', {method: 'POST', body: JSON.stringify(body)})).json();
       renderPlaylists(); lastKey = ''; load();
       toast('Saved paths & pipeline settings!');
     } catch (err) { toast(err.message); }
+  } else if (t.id === 'hr-reset-btn') {
+    try { const r = await (await api('/api/hires-reset', {method: 'POST', body: '{}'})).json(); toast(`Re-opened ${r.reopened} 16-bit track(s) for 24-bit checks.`); load(); } catch (err) { toast(err.message); }
   } else if (t.id === 'showall') { showAll = true; render(); }
   else if (t.id === 'logrefresh') loadLog();
 });

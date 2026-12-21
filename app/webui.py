@@ -97,6 +97,7 @@ def get_ui_settings() -> dict:
             "lyrics_enabled": bool(CFG.lyrics.enabled),
             "art_mb_fallback": bool(CFG.art.musicbrainz_fallback),
             "loudness_enabled": bool(CFG.loudness.enabled),
+            "hires_upgrade_enabled": bool(CFG.hires_upgrade.enabled),
         },
     }
 
@@ -168,6 +169,7 @@ def save_ui_settings(body: dict) -> dict:
         "lyrics_enabled": bool(rf.get("lyrics_enabled", cur["features"]["lyrics_enabled"])),
         "art_mb_fallback": bool(rf.get("art_mb_fallback", cur["features"]["art_mb_fallback"])),
         "loudness_enabled": bool(rf.get("loudness_enabled", cur["features"]["loudness_enabled"])),
+        "hires_upgrade_enabled": bool(rf.get("hires_upgrade_enabled", cur["features"]["hires_upgrade_enabled"])),
     }
 
     saved = {"active_playlist_id": active_id, "playlists": playlists, "paths": paths, "features": features}
@@ -253,9 +255,9 @@ def read_progress(running: bool) -> dict | None:
                 if "[spotdl]" in line:
                     out["stage"] = "spotdl"
                     break
-                if "[soulseek]" in line:
-                    out["stage"] = "soulseek"
-                    m_tot = re.search(r"\[soulseek\]\s+(\d+)\s+tracks\s+->", line)
+                if "[soulseek]" in line or "[hires]" in line:
+                    out["stage"] = "hires" if "[hires]" in line else "soulseek"
+                    m_tot = re.search(r"\[(?:soulseek|hires)\]\s+(\d+)\s+tracks\s+->", line)
                     if m_tot:
                         out["total"] = int(m_tot.group(1))
                     break
@@ -266,9 +268,9 @@ def read_progress(running: bool) -> dict | None:
         except OSError:
             pass
     sk = (CFG.paths.state_dir / "logs" / out["log_file"]) if out["log_file"] else _latest_sockseek_log()
-    if sk and sk.exists() and (out["stage"] == "soulseek" or run_start_mtime):
+    if sk and sk.exists() and (out["stage"] in ("soulseek", "hires") or run_start_mtime):
         try:
-            if out["stage"] == "soulseek" and "got " not in tail.split("[soulseek]")[-1]:
+            if out["stage"] in ("soulseek", "hires") and f"[{out['stage']}] got " not in tail and "got " not in tail.split(f"[{out['stage']}]")[-1]:
                 text = sk.read_text(encoding="utf-8", errors="replace")
                 m_tot = re.search(r"\[cli\]\s+Downloading\s+(\d+)\s+tracks:", text)
                 if m_tot:
@@ -293,7 +295,8 @@ def build_state() -> dict:
     running = is_running()
     cols = ("t.id, t.position, t.title, t.artist, t.album, t.duration_s, t.status, t.slsk_attempts, t.fallback_attempts, "
             "t.upgrade_attempts, t.next_attempt_at, t.last_attempt_at, t.last_reason, t.source, t.codec, t.bitrate_kbps, "
-            "t.sample_rate, t.bit_depth, t.duration_delta, t.flags, t.art_state, t.lufs, tl.status AS lyrics_status")
+            "t.sample_rate, t.bit_depth, t.duration_delta, t.flags, t.art_state, t.lufs, "
+            "t.hires_attempts, t.hires_done, tl.status AS lyrics_status")
     tracks = [dict(r) for r in db.execute(
         f"SELECT {cols} FROM tracks t LEFT JOIN track_lyrics tl ON tl.track_id=t.id "
         "WHERE t.in_playlist=1 ORDER BY t.position"
@@ -317,7 +320,8 @@ def build_state() -> dict:
         "last_run": updated,
         "now": time.time(),
         "limits": {"soulseek": CFG.soulseek.max_attempts, "fallback": CFG.fallback.max_attempts,
-                   "upgrade_days": CFG.upgrade.every_days},
+                   "upgrade_days": CFG.upgrade.every_days, "hires_attempts": CFG.hires_upgrade.max_attempts,
+                   "hires_bit_depth": CFG.hires_upgrade.target_bit_depth},
         "inbox": {"waiting": waiting, "rejected": len(list(rejected.iterdir())) if rejected.exists() else 0},
         "setup": {
             "source_type": CFG.source.type,
@@ -428,6 +432,15 @@ class Handler(BaseHTTPRequestHandler):
                     out[label] = [{"name": p.name, "mb": round(p.stat().st_size / 1e6, 1)} for p in sorted(d.iterdir())
                                   if p.is_file() and not p.name.startswith(".")] if d.exists() else []
                 self._json(out)
+            elif u.path == "/api/hires-reset":
+                db = ms.open_db(CFG)
+                with db:
+                    k = db.execute(
+                        "UPDATE tracks SET hires_attempts=0, hires_done=0, next_attempt_at=0 "
+                        "WHERE in_playlist=1 AND status='COMPLETE_FLAC' AND COALESCE(bit_depth,0) < ?",
+                        (CFG.hires_upgrade.target_bit_depth,),
+                    ).rowcount
+                self._json({"reopened": k})
             elif u.path == "/api/settings":
                 self._json(get_ui_settings())
             else:
@@ -463,6 +476,15 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         self._json({"error": "bad id"}, 400)
                         return
+                self._json({"reopened": k})
+            elif u.path == "/api/hires-reset":
+                db = ms.open_db(CFG)
+                with db:
+                    k = db.execute(
+                        "UPDATE tracks SET hires_attempts=0, hires_done=0, next_attempt_at=0 "
+                        "WHERE in_playlist=1 AND status='COMPLETE_FLAC' AND COALESCE(bit_depth,0) < ?",
+                        (CFG.hires_upgrade.target_bit_depth,),
+                    ).rowcount
                 self._json({"reopened": k})
             elif u.path == "/api/settings":
                 try:
