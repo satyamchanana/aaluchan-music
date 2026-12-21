@@ -2,428 +2,426 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#05050B">
-<title>musicsync</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Library ledger</title>
 <style>
+/*
+ * Design brief: Index Ledger Catalogue
+ * ------------------------------------
+ * Concept: A calm, monochrome library catalogue ledger printed in ink on paper.
+ *          Structure comes from 1px hairline rules and whitespace, never floating
+ *          cards, blur, or decorative gradients. Status uses distinct shapes plus
+ *          text labels so colour is never the sole carrier of meaning.
+ *
+ * Palette tokens (light default / true-neutral dark via prefers-color-scheme):
+ *   --paper   #F6F5F2 / #121212   page ground
+ *   --surface #FFFFFF / #1A1A1A   inputs, sticky header, popover surface
+ *   --ink     #161616 / #EBEAE6   primary text and lossless glyph
+ *   --mute    #55534C / #A3A098   secondary labels and metadata (>= 5.7:1)
+ *   --rule    #D4D0C7 / #2F2F2C   1px hairline borders
+ *   --tint    #ECEAE3 / #1F1F1D   hover row and subtle bands
+ *   --accent  #A85F00 / #E09A1F   sodium amber: primary action, focus, active tab
+ *   --accent-ink #FFFFFF / #14120E text on accent fill
+ *   --err     #B42318 / #EB6E62   only for "Needs help" and unreachable banner
+ *
+ * Type scale (tabular numerals everywhere):
+ *   --t-xs: 12px  table headers, metadata, legend
+ *   --t-sm: 14px  UI controls, table cells, facts
+ *   --t-md: 16px  body prose, lede
+ *   --t-lg: 22px  section headings
+ *   --t-xl: 32px  library title (serif)
+ *   Roles: serif ("Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif)
+ *          for library title and track titles; system-ui sans for everything else.
+ *
+ * Spacing scale (4px base): 4, 8, 12, 16, 20, 24, 32, 48px.
+ *
+ * Components: masthead, warning banner, live progress rule, data strip + legend,
+ *             underline tablist, filter bar, ruled track ledger table, expandable
+ *             track detail drawer, playlist index + forms, inbox lists, log pre,
+ *             toast popover.
+ */
 :root{
-  --bg:#05050B;
-  --glass:rgba(20,18,38,.58);
-  --glass-strong:rgba(26,23,48,.76);
-  --glass-soft:rgba(255,255,255,.045);
-  --line:rgba(196,181,253,.14);
-  --line-bright:rgba(196,181,253,.28);
-  --ink:#F4F2FF;
-  --mute:#A6A2C9;
-  --purple:#9B6DFF;
-  --purple-deep:#6D28D9;
-  --blue:#4C8DFF;
-  --cyan:#67E8F9;
-  --lossless:#9B6DFF;
-  --lossy:#FBBF24;
-  --wait:#6B7280;
-  --gone:#FB7185;
-  --ok:#34D399;
-  --grad:linear-gradient(135deg,#8B5CF6 0%,#4C8DFF 100%);
-  --grad-soft:linear-gradient(135deg,rgba(139,92,246,.22),rgba(76,141,255,.18));
-  --r-xl:28px;
-  --r-lg:22px;
-  --r-md:16px;
-  --shadow:0 18px 50px rgba(0,0,0,.48), inset 0 1px 0 rgba(255,255,255,.08);
-  --spring:cubic-bezier(.22,1,.36,1);
-  --font:"SF Pro Rounded","Segoe UI Variable Display","Segoe UI","Nunito","Avenir Next",system-ui,sans-serif;
-  color-scheme:dark;
+  --paper:#F6F5F2;
+  --surface:#FFFFFF;
+  --ink:#161616;
+  --mute:#55534C;
+  --rule:#D4D0C7;
+  --tint:#ECEAE3;
+  --accent:#A85F00;
+  --accent-hover:#8B4E00;
+  --accent-ink:#FFFFFF;
+  --err:#B42318;
+  --err-bg:#FDF2F1;
+  --warn-bg:#FCF6EA;
+  --hatch:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='6'%3E%3Cpath d='M-1 7L7 -1M-1 1L1 -1M5 7L7 5' stroke='%2355534C' stroke-width='1.2'/%3E%3C/svg%3E");
+  --serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --t-xs:12px;--t-sm:14px;--t-md:16px;--t-lg:22px;--t-xl:32px;
+  --ease:140ms ease-out;
+  color-scheme:light dark;
 }
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;min-height:100%;background:var(--bg);color:var(--ink);font:15px/1.5 var(--font);font-variant-numeric:tabular-nums;overflow-x:hidden}
-body::before,body::after{
-  content:"";position:fixed;border-radius:50%;filter:blur(95px);pointer-events:none;z-index:0;opacity:.5;
-  animation:drift 18s ease-in-out infinite alternate;
+@media (prefers-color-scheme:dark){
+  :root{
+    --paper:#121212;
+    --surface:#1A1A1A;
+    --ink:#EBEAE6;
+    --mute:#A3A098;
+    --rule:#2F2F2C;
+    --tint:#1F1F1D;
+    --accent:#E09A1F;
+    --accent-hover:#ECA832;
+    --accent-ink:#14120E;
+    --err:#EB6E62;
+    --err-bg:#2A1715;
+    --warn-bg:#241D11;
+    --hatch:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='6'%3E%3Cpath d='M-1 7L7 -1M-1 1L1 -1M5 7L7 5' stroke='%23A3A098' stroke-width='1.2'/%3E%3C/svg%3E");
+  }
 }
-body::before{width:52vw;height:52vw;max-width:620px;max-height:620px;top:-14vh;left:-10vw;background:radial-gradient(circle,#7C3AED 0%,transparent 70%)}
-body::after{width:56vw;height:56vw;max-width:680px;max-height:680px;bottom:-18vh;right:-12vw;background:radial-gradient(circle,#2563EB 0%,transparent 70%);animation-delay:-8s}
-@keyframes drift{from{transform:translate3d(0,0,0) scale(1)}to{transform:translate3d(4vw,3vh,0) scale(1.08)}}
-@keyframes shimmer{0%{background-position:-200% 0}100%{background-position:200% 0}}
-@keyframes popIn{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
-
-.wrap{position:relative;z-index:1;max-width:1060px;margin:0 auto;padding:24px 18px 110px}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--paper);color:var(--ink);font:400 var(--t-sm)/1.45 var(--sans);font-variant-numeric:tabular-nums;-webkit-text-size-adjust:100%}
+.wrap{max-width:1120px;margin:0 auto;padding:24px 16px 96px}
 button,input{font:inherit;color:inherit}
 button{cursor:pointer}
-:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+[hidden]{display:none!important}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
 
-.glass{
-  background:var(--glass);
-  border:1px solid var(--line);
-  border-radius:var(--r-xl);
-  box-shadow:var(--shadow);
-  backdrop-filter:blur(26px) saturate(155%);
-  -webkit-backdrop-filter:blur(26px) saturate(155%);
-}
+/* Masthead */
+.masthead{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;padding-bottom:16px;border-bottom:1px solid var(--ink)}
+.masthead h1{font:400 var(--t-xl)/1.1 var(--serif);margin:0;letter-spacing:-.01em;overflow-wrap:anywhere}
+.meta{font-size:var(--t-xs);color:var(--mute);margin-top:4px}
+.head-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 
-/* One UI Hero */
-.hero{padding:34px 28px 26px;display:grid;gap:18px;animation:popIn .45s var(--spring)}
-.hero-top{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
-.eyebrow{display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border-radius:999px;background:var(--grad-soft);border:1px solid var(--line-bright);font-size:12px;font-weight:650;letter-spacing:.03em;color:#DCD4FF;width:max-content}
-.eyebrow .pulse{width:7px;height:7px;border-radius:50%;background:var(--cyan);box-shadow:0 0 10px var(--cyan)}
-h1{font-size:clamp(32px,6vw,46px);line-height:1.05;margin:10px 0 4px;font-weight:750;letter-spacing:-.028em;background:linear-gradient(120deg,#FFFFFF 10%,#DDD6FE 55%,#93C5FD 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
-.syncmeta{color:var(--mute);font-size:13.5px}
-.hero-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-
+/* Buttons */
 .btn{
-  border:0;border-radius:999px;padding:12px 22px;font-weight:700;font-size:14.5px;
-  background:var(--grad);color:#fff;
-  box-shadow:0 10px 28px rgba(109,40,217,.42), inset 0 1px 0 rgba(255,255,255,.32);
-  transition:transform .2s var(--spring),box-shadow .2s var(--spring),filter .2s;
+  min-height:44px;padding:0 16px;border:1px solid var(--rule);border-radius:3px;
+  background:var(--surface);color:var(--ink);font-weight:600;font-size:var(--t-sm);
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  transition:opacity var(--ease),border-color var(--ease),background-color var(--ease);
 }
-.btn:hover:not(:disabled){transform:translateY(-2px) scale(1.02);filter:brightness(1.08);box-shadow:0 14px 34px rgba(76,141,255,.45), inset 0 1px 0 rgba(255,255,255,.38)}
-.btn:active:not(:disabled){transform:scale(.96)}
-.btn:disabled{opacity:.55;cursor:default}
-.btn.ghost{
-  background:var(--glass-soft);color:var(--ink);border:1px solid var(--line-bright);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.08);
-  padding:10px 18px;font-weight:600;
-}
-.btn.ghost:hover:not(:disabled){background:rgba(139,92,246,.16);border-color:rgba(167,139,250,.5)}
-.btn.danger{background:rgba(251,113,133,.14);color:#FECDD3;border:1px solid rgba(251,113,133,.35);box-shadow:none;padding:8px 14px;font-size:13px}
-.btn.sm{padding:8px 15px;font-size:13px}
+.btn:hover:not(:disabled){border-color:var(--ink);background:var(--tint)}
+.btn:disabled{opacity:.5;cursor:default}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.btn.primary:hover:not(:disabled){background:var(--accent-hover);border-color:var(--accent-hover)}
+.btn.danger{color:var(--err);border-color:var(--err)}
+.btn.danger:hover:not(:disabled){background:var(--err-bg)}
 
-.lede{font-size:16.5px;line-height:1.45;margin:0;color:#E7E3FF}
-
-/* Glass progress bars */
-.gprogress{display:grid;gap:8px}
-.gp-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:13.5px}
-.gp-head b{font-weight:700}
-.gp-head span{color:var(--mute)}
-.gp-track{
-  position:relative;height:16px;border-radius:999px;
-  background:rgba(255,255,255,.06);
-  border:1px solid rgba(255,255,255,.12);
-  box-shadow:inset 0 2px 6px rgba(0,0,0,.55), 0 1px 0 rgba(255,255,255,.05);
-  overflow:hidden;display:flex;
-}
-.gp-track.lg{height:20px}
-.gp-seg{
-  height:100%;position:relative;transition:width .55s var(--spring);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.35), 0 0 18px rgba(139,92,246,.45);
-}
-.gp-seg::after{
-  content:"";position:absolute;inset:0;border-radius:inherit;
-  background:linear-gradient(180deg,rgba(255,255,255,.32) 0%,rgba(255,255,255,0) 55%);
-}
-.gp-seg.flac{background:linear-gradient(90deg,#7C3AED,#A855F7,#4C8DFF)}
-.gp-seg.lossy{background:linear-gradient(90deg,#F59E0B,#FBBF24)}
-.gp-seg.live{
-  background:linear-gradient(90deg,#7C3AED 0%,#4C8DFF 45%,#67E8F9 60%,#7C3AED 100%);
-  background-size:220% 100%;animation:shimmer 2.4s linear infinite;
-}
-
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
-.stat{
-  padding:14px 16px;border-radius:var(--r-lg);
-  background:rgba(255,255,255,.04);border:1px solid var(--line);
-  display:grid;gap:2px;transition:transform .2s var(--spring),border-color .2s;
-}
-.stat:hover{transform:translateY(-2px);border-color:var(--line-bright)}
-.stat b{font-size:24px;line-height:1.15;font-weight:750}
-.stat span{font-size:12.5px;color:var(--mute)}
-.stat.purple b{color:#C4B5FD}
-.stat.blue b{color:#93C5FD}
-.stat.amber b{color:#FCD34D}
-.stat.cyan b{color:#A5F3FC}
-
-/* Banner & live card */
+/* Banners */
 .banner{
-  padding:14px 18px;border-radius:var(--r-lg);margin-top:16px;font-size:14px;font-weight:550;
-  background:rgba(244,63,94,.2);border:1px solid rgba(251,113,133,.45);color:#FFE4E6;
-  backdrop-filter:blur(18px);
+  margin-top:16px;padding:12px 14px;border:1px solid var(--err);border-left-width:3px;
+  border-radius:2px;background:var(--err-bg);color:var(--ink);font-size:var(--t-sm);
 }
-.banner.warn{background:rgba(245,158,11,.18);border-color:rgba(251,191,36,.42);color:#FEF3C7}
+.banner.warn{border-color:var(--accent);background:var(--warn-bg)}
 
-.livecard{padding:18px 22px;margin-top:16px;display:grid;gap:10px;border-color:rgba(139,92,246,.38);background:linear-gradient(135deg,rgba(109,40,217,.24),rgba(37,99,235,.2))}
-.live-sub{font-size:13px;color:#D8D2F8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* Summary lede & live progress */
+.lede{margin:16px 0 0;font-size:var(--t-md);line-height:1.45;max-width:66ch}
+.live{margin-top:16px;padding:12px 0;border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);display:grid;gap:8px}
+.live-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;font-size:var(--t-sm)}
+.live-track{height:6px;width:100%;background:var(--tint);border:1px solid var(--rule);border-radius:2px;overflow:hidden}
+.live-fill{height:100%;background:var(--accent);transition:width var(--ease)}
+.live-sub{font-size:var(--t-xs);color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-/* Strip & Chips */
-.strip-wrap{padding:16px 20px;margin-top:16px;display:grid;gap:12px}
-.strip{display:flex;flex-wrap:wrap;gap:4px}
-.cell{width:10px;height:10px;border-radius:999px;border:0;padding:0;background:var(--lossless);box-shadow:0 0 8px rgba(155,109,255,.45);transition:transform .16s var(--spring),opacity .16s}
-.cell:hover{transform:scale(1.5)}
-.cell.lossy{background:var(--lossy);box-shadow:0 0 8px rgba(251,191,36,.4)}
-.cell.wait{background:rgba(255,255,255,.16);box-shadow:none}
-.cell.gone{background:var(--gone);box-shadow:0 0 8px rgba(251,113,133,.45)}
-.cell.dim{opacity:.14;box-shadow:none}
-.cell.sel{outline:2px solid #fff;outline-offset:2px;transform:scale(1.35);opacity:1}
-
-.chips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.chip{
-  display:inline-flex;gap:7px;align-items:center;
-  border:1px solid var(--line);background:rgba(255,255,255,.045);
-  border-radius:999px;padding:7px 14px;font-size:13.5px;font-weight:550;
-  transition:all .2s var(--spring);
+/* Signature data strip */
+.strip-block{margin-top:16px;padding-bottom:16px;border-bottom:1px solid var(--rule);display:grid;gap:12px}
+.strip-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.legend{display:flex;flex-wrap:wrap;gap:8px 16px;font-size:var(--t-xs);color:var(--mute);align-items:center}
+.legend-item{display:inline-flex;align-items:center;gap:6px}
+.legend-item b{color:var(--ink);font-weight:600}
+.strip{display:flex;flex-wrap:wrap;gap:2px}
+.cell{
+  width:10px;height:10px;padding:0;border:0;border-radius:0;background:var(--ink);
+  transition:opacity var(--ease),transform var(--ease);
 }
-.chip:hover{background:rgba(139,92,246,.16);transform:translateY(-1px)}
-.chip[aria-pressed=true]{background:var(--grad);border-color:transparent;color:#fff;box-shadow:0 6px 18px rgba(109,40,217,.38)}
-.chip .cell{width:8px;height:8px;pointer-events:none}
-.chip b{font-weight:750}
+.cell.lossy{background-color:var(--paper);background-image:var(--hatch);border:1px solid var(--mute)}
+.cell.wait{background:transparent;border:1px solid var(--mute)}
+.cell.gone{background:var(--err);border-radius:50%}
+.cell.dim{opacity:.18}
+.cell.sel{outline:2px solid var(--accent);outline-offset:1px;opacity:1;transform:scale(1.15)}
+.glyph{display:inline-block;width:10px;height:10px;flex-shrink:0;vertical-align:-1px}
+.glyph.lossless{background:var(--ink)}
+.glyph.lossy{background-color:var(--paper);background-image:var(--hatch);border:1px solid var(--mute)}
+.glyph.wait{background:transparent;border:1px solid var(--mute)}
+.glyph.gone{background:var(--err);border-radius:50%}
 
-/* Floating One UI pill navigation */
-nav.tabs{
-  position:sticky;top:12px;z-index:20;margin:20px 0 16px;padding:6px;
-  display:grid;grid-template-columns:repeat(4,1fr);gap:6px;
-  border-radius:999px;background:rgba(14,12,28,.76);border:1px solid var(--line-bright);
-  backdrop-filter:blur(26px) saturate(160%);-webkit-backdrop-filter:blur(26px) saturate(160%);
-  box-shadow:0 12px 34px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.09);
-}
+/* Tabs */
+nav.tabs{display:flex;gap:4px;border-bottom:1px solid var(--rule);margin-top:8px;overflow-x:auto}
 nav.tabs button{
-  border:0;border-radius:999px;background:transparent;color:var(--mute);
-  padding:11px 10px;font-weight:650;font-size:14px;
-  transition:all .22s var(--spring);
+  min-height:44px;padding:0 14px;border:0;border-bottom:2px solid transparent;margin-bottom:-1px;
+  background:transparent;color:var(--mute);font-weight:600;font-size:var(--t-sm);white-space:nowrap;
+  transition:color var(--ease),border-color var(--ease);
 }
 nav.tabs button:hover{color:var(--ink)}
-nav.tabs button[aria-selected=true]{
-  background:var(--grad);color:#fff;
-  box-shadow:0 6px 20px rgba(109,40,217,.42), inset 0 1px 0 rgba(255,255,255,.28);
-}
+nav.tabs button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--accent)}
 
-/* Tracks panel */
-.tools{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+/* Toolbar & filters */
+.toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center;padding:16px 0 12px}
 .input{
-  width:100%;padding:12px 18px;border:1px solid var(--line-bright);border-radius:999px;
-  background:rgba(12,10,24,.68);color:var(--ink);font:inherit;
-  box-shadow:inset 0 2px 8px rgba(0,0,0,.35);
-  transition:border-color .2s,box-shadow .2s;
+  min-height:44px;padding:0 12px;border:1px solid var(--rule);border-radius:2px;
+  background:var(--surface);color:var(--ink);font-size:var(--t-sm);width:100%;
+  transition:border-color var(--ease);
 }
-.input:focus{outline:none;border-color:#A78BFA;box-shadow:0 0 0 3px rgba(139,92,246,.22),inset 0 2px 8px rgba(0,0,0,.35)}
-.tools .input{flex:1;min-width:210px}
+.input:hover{border-color:var(--mute)}
+.input:focus{outline:none;border-color:var(--accent)}
+.toolbar .search{flex:1;min-width:200px}
+.filters{display:flex;flex-wrap:wrap;gap:6px;padding-bottom:12px}
+.chip{
+  min-height:44px;padding:0 12px;border:1px solid var(--rule);border-radius:2px;
+  background:var(--surface);color:var(--ink);font-size:var(--t-xs);font-weight:500;
+  display:inline-flex;align-items:center;gap:6px;
+  transition:border-color var(--ease),background-color var(--ease);
+}
+.chip:hover{background:var(--tint)}
+.chip[aria-pressed=true]{border-color:var(--accent);border-bottom-width:2px;font-weight:700;background:var(--tint)}
+.chip b{font-weight:700}
 
-ul.rows{list-style:none;margin:0;padding:0;display:grid;gap:10px}
-.row{
-  border-radius:var(--r-lg);background:var(--glass);border:1px solid var(--line);
-  backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);
-  overflow:hidden;transition:border-color .2s,transform .2s var(--spring),background .2s;
+/* Dense ruled ledger table */
+.table-wrap{width:100%;overflow-x:visible}
+table.ledger{width:100%;border-collapse:collapse;table-layout:fixed}
+table.ledger thead th{
+  position:sticky;top:0;z-index:2;
+  background:var(--paper);border-top:1px solid var(--ink);border-bottom:1px solid var(--ink);
+  padding:8px 8px;text-align:left;font-size:var(--t-xs);font-weight:600;color:var(--mute);
+  text-transform:uppercase;letter-spacing:.04em;
 }
-.row:hover{border-color:var(--line-bright);background:rgba(28,24,52,.66)}
-.rowhead{
-  all:unset;box-sizing:border-box;display:grid;
-  grid-template-columns:52px minmax(0,1.6fr) 130px minmax(0,1fr);
-  gap:4px 14px;align-items:center;width:100%;padding:12px 14px;cursor:pointer;
+table.ledger tbody tr.trow{border-bottom:1px solid var(--rule);transition:background-color var(--ease)}
+table.ledger tbody tr.trow:hover{background:var(--tint)}
+table.ledger tbody tr.trow[aria-expanded=true]{background:var(--tint)}
+table.ledger tbody tr.trow td{padding:8px;vertical-align:middle}
+.col-pos{width:44px;color:var(--mute);font-size:var(--t-xs)}
+.col-track{width:34%}
+.col-album{width:22%;color:var(--mute)}
+.col-fmt{width:14%}
+.col-src{width:12%;color:var(--mute);font-size:var(--t-xs)}
+.col-status{width:130px}
+.rowbtn{
+  all:unset;box-sizing:border-box;display:flex;align-items:center;gap:10px;width:100%;
+  min-height:44px;cursor:pointer;
 }
-.rowhead:focus-visible{outline:2px solid var(--blue);outline-offset:-2px;border-radius:var(--r-lg)}
-.art{
-  width:52px;height:52px;border-radius:16px;object-fit:cover;
-  background:var(--grad-soft);border:1px solid var(--line);
-  display:grid;place-items:center;color:#DCD4FF;font-weight:750;font-size:20px;
+.rowbtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.thumb{
+  width:32px;height:32px;flex-shrink:0;object-fit:cover;border:1px solid var(--rule);border-radius:2px;
+  background:var(--tint);display:grid;place-items:center;font-family:var(--serif);font-size:14px;color:var(--mute);
 }
-.who{min-width:0}
-.who b{display:block;font-weight:700;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.who span{display:block;color:var(--mute);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.state{display:inline-flex;align-items:center;gap:7px;font-weight:650;font-size:13px;padding:5px 11px;border-radius:999px;background:rgba(255,255,255,.05);width:max-content}
-.state .cell{pointer-events:none}
-.q{color:var(--mute);font-size:12.5px;min-width:0}
-.q em{font-style:normal;color:#DDD6FE;font-weight:700}
+.track-text{min-width:0;display:block}
+.track-title{display:block;font:400 var(--t-sm)/1.3 var(--serif);color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.track-artist{display:block;font-size:var(--t-xs);color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.trunc{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fmt-main{display:block;font-size:var(--t-xs);color:var(--ink);font-weight:600}
+.fmt-sub{display:block;font-size:var(--t-xs);color:var(--mute)}
+.status-cell{display:inline-flex;align-items:center;gap:6px;font-size:var(--t-xs);font-weight:600;white-space:nowrap}
+.status-cell.gone{color:var(--err)}
 
-.detail{padding:4px 18px 20px 80px;display:grid;gap:14px;border-top:1px solid rgba(255,255,255,.06);animation:popIn .25s var(--spring)}
-.detail h3{margin:10px 0 4px;font-size:13px;font-weight:700;color:#C4B5FD;text-transform:uppercase;letter-spacing:.05em}
-.detail p,.detail ul{margin:0;color:#E5E2FA;font-size:14px}
+/* Detail expansion row */
+tr.drow td{padding:0;border-bottom:1px solid var(--ink);background:var(--surface)}
+.detail{padding:16px 16px 20px 52px;display:grid;gap:16px;max-width:780px}
+.detail h3{margin:0 0 4px;font-size:var(--t-xs);font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--mute)}
+.detail p,.detail ul{margin:0;font-size:var(--t-sm);line-height:1.5}
 .detail ul{padding-left:18px}
-.facts{display:grid;grid-template-columns:max-content 1fr;gap:4px 18px;margin:0;font-size:13.5px}
-.facts dt{color:var(--mute)} .facts dd{margin:0;color:#F3F1FF}
-.actions{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-.actions label.opt{font-size:13px;color:var(--mute);display:flex;gap:7px;align-items:center;cursor:pointer}
-.more{margin:18px 0 0;text-align:center}
+.detail li{margin:2px 0}
+.facts{display:grid;grid-template-columns:max-content 1fr;gap:4px 20px;margin:0;font-size:var(--t-sm)}
+.facts dt{color:var(--mute)}
+.facts dd{margin:0}
+.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.checkline{min-height:44px;display:inline-flex;align-items:center;gap:8px;font-size:var(--t-sm);color:var(--mute);cursor:pointer;padding:0 4px}
+.checkline input{width:18px;height:18px;accent-color:var(--accent);margin:0}
+.more{padding:16px 0}
+.empty{padding:32px 0;color:var(--mute);font-size:var(--t-sm);border-bottom:1px solid var(--rule)}
 
-/* Panels / Playlists / Settings */
-.stack{display:grid;gap:16px}
-.card{padding:22px 24px;display:grid;gap:14px}
-.card h2{margin:0;font-size:20px;font-weight:750;letter-spacing:-.015em}
-.card h3{margin:0;font-size:14px;font-weight:700;color:#C4B5FD}
-.card p{margin:0;color:var(--mute);font-size:14px;max-width:66ch}
-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
-.field{display:grid;gap:6px}
-.field label{font-size:12.5px;font-weight:650;color:#C4B5FD;padding-left:8px}
+/* Section stacks (Playlists, Upload, Activity) */
+.section{padding:20px 0;border-bottom:1px solid var(--rule);display:grid;gap:12px}
+.section h2{margin:0;font:400 var(--t-lg)/1.2 var(--serif)}
+.section h3{margin:0;font-size:var(--t-xs);font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--mute)}
+.section p{margin:0;color:var(--mute);max-width:66ch;font-size:var(--t-sm)}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.field{display:grid;gap:4px}
+.field label{font-size:var(--t-xs);font-weight:600;color:var(--mute)}
 
-.pl-list{display:grid;gap:10px}
-.pl-item{
-  padding:14px 16px;border-radius:var(--r-lg);background:rgba(255,255,255,.04);border:1px solid var(--line);
-  display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;
-  transition:border-color .2s,background .2s;
+.pl-list{border-top:1px solid var(--rule)}
+.pl-item{padding:12px 0;border-bottom:1px solid var(--rule);display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.pl-item.active .pl-name{color:var(--ink)}
+.pl-info{min-width:0;flex:1;display:grid;gap:2px}
+.pl-name{font:400 var(--t-md)/1.3 var(--serif);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pl-tag{font:600 var(--t-xs)/1 var(--sans);color:var(--accent);border:1px solid var(--accent);padding:3px 6px;border-radius:2px}
+.pl-sub{font-size:var(--t-xs);color:var(--mute);overflow-wrap:anywhere;font-family:var(--mono)}
+
+.toggle-list{border-top:1px solid var(--rule)}
+.toggle-row{
+  min-height:48px;display:flex;justify-content:space-between;align-items:center;gap:12px;
+  border-bottom:1px solid var(--rule);cursor:pointer;font-size:var(--t-sm);
 }
-.pl-item.active{background:var(--grad-soft);border-color:rgba(167,139,250,.55)}
-.pl-info{min-width:0;flex:1}
-.pl-info b{display:flex;align-items:center;gap:8px;font-size:15.5px}
-.pl-info span{display:block;font-size:12.5px;color:var(--mute);word-break:break-all}
-.pill-tag{font-size:11px;font-weight:750;padding:3px 9px;border-radius:999px;background:var(--grad);color:#fff}
+.toggle-row input{width:18px;height:18px;accent-color:var(--accent);margin:0;flex-shrink:0}
 
-.toggles{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
-.toggle{
-  display:flex;align-items:center;justify-content:space-between;gap:12px;
-  padding:12px 15px;border-radius:var(--r-md);background:rgba(255,255,255,.04);border:1px solid var(--line);
-  font-size:13.5px;font-weight:600;cursor:pointer;
+.filelist{margin:0;padding-left:18px;font-size:var(--t-sm)}
+.filelist li{margin:4px 0;overflow-wrap:anywhere}
+.logbar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.seg{display:inline-flex;border:1px solid var(--rule);border-radius:2px;overflow:hidden}
+.seg button{
+  min-height:44px;padding:0 14px;border:0;border-right:1px solid var(--rule);
+  background:var(--surface);color:var(--mute);font-size:var(--t-xs);font-weight:600;
 }
-.toggle input{appearance:none;width:44px;height:26px;border-radius:999px;background:rgba(255,255,255,.15);position:relative;flex-shrink:0;transition:background .22s var(--spring);cursor:pointer;margin:0}
-.toggle input::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.35);transition:transform .22s var(--spring)}
-.toggle input:checked{background:var(--grad)}
-.toggle input:checked::after{transform:translateX(18px)}
-
-.logpick{display:inline-flex;padding:4px;border-radius:999px;background:rgba(255,255,255,.05);border:1px solid var(--line)}
-.logpick button{background:transparent;border:0;border-radius:999px;padding:7px 14px;font-size:13px;font-weight:600;color:var(--mute);transition:all .2s var(--spring)}
-.logpick button[aria-pressed=true]{background:var(--grad);color:#fff}
+.seg button:last-child{border-right:0}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--paper)}
 pre.log{
-  background:rgba(8,7,18,.82);border:1px solid var(--line);border-radius:var(--r-lg);
-  padding:16px;overflow:auto;max-height:58vh;margin:0;
-  font:12.5px/1.55 ui-monospace,Menlo,Consolas,monospace;color:#DDD6FE;white-space:pre-wrap;
+  margin:0;padding:12px;border:1px solid var(--rule);border-radius:2px;background:var(--surface);
+  overflow:auto;max-height:60vh;font:400 var(--t-xs)/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;
 }
-.filelist{margin:4px 0 0;padding-left:20px;color:#E5E2FA}
-.empty{padding:34px 16px;text-align:center;color:var(--mute);border-radius:var(--r-lg);background:rgba(255,255,255,.025);border:1px dashed var(--line)}
 
+/* Popover toast (only shadow in stylesheet) */
 #toast{
-  position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(16px);
-  background:var(--glass-strong);border:1px solid var(--line-bright);color:#fff;
-  padding:12px 20px;border-radius:999px;font-size:14px;font-weight:600;
-  box-shadow:0 14px 40px rgba(0,0,0,.6);backdrop-filter:blur(22px);
-  opacity:0;pointer-events:none;transition:all .25s var(--spring);z-index:50;max-width:92vw;text-align:center;
+  position:fixed;left:50%;bottom:20px;transform:translateX(-50%) translateY(8px);
+  max-width:calc(100vw - 32px);padding:10px 16px;border-radius:3px;
+  background:var(--ink);color:var(--paper);font-size:var(--t-sm);font-weight:500;
+  box-shadow:0 4px 14px rgba(0,0,0,.22);
+  opacity:0;pointer-events:none;transition:opacity var(--ease),transform var(--ease);z-index:40;
 }
 #toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
-[hidden]{display:none!important}
 
-@media (max-width:740px){
-  .wrap{padding:14px 12px 100px}
-  .hero{padding:24px 20px 20px}
-  .rowhead{grid-template-columns:52px minmax(0,1fr)}
-  .rowhead .state,.rowhead .q{grid-column:2}
-  .detail{padding:6px 16px 18px}
-  nav.tabs button{font-size:12.5px;padding:10px 6px}
+/* Mobile collapse below 640px */
+@media (max-width:640px){
+  .wrap{padding:16px 12px 84px}
+  .masthead h1{font-size:26px}
+  table.ledger thead,.col-pos,.col-album,.col-src{display:none}
+  table.ledger,table.ledger tbody,table.ledger tr.trow,table.ledger tr.trow td,table.ledger tr.drow,table.ledger tr.drow td{display:block;width:100%}
+  table.ledger tbody tr.trow{padding:8px 0;display:grid;grid-template-columns:1fr auto;grid-template-areas:"track status" "fmt fmt";gap:2px 8px;align-items:center}
+  table.ledger tbody tr.trow td{padding:0}
+  td.col-track{grid-area:track;min-width:0;width:auto}
+  td.col-status{grid-area:status;width:auto;justify-self:end}
+  td.col-fmt{grid-area:fmt;width:auto;padding-left:42px!important}
+  .fmt-main,.fmt-sub{display:inline}
+  .fmt-sub::before{content:" · "}
+  .detail{padding:12px 4px 16px}
 }
 @media (prefers-reduced-motion:reduce){
-  body::before,body::after,.gp-seg.live{animation:none}
   *{transition:none!important}
 }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <section class="glass hero">
-    <div class="hero-top">
-      <div>
-        <div class="eyebrow"><span class="pulse"></span><span id="eyebrow-txt">Soulseek · LRCLIB · ReplayGain</span></div>
-        <h1 id="title">Library</h1>
-        <div class="syncmeta" id="lastrun">Loading…</div>
-      </div>
-      <div class="hero-actions">
-        <button class="btn" id="syncbtn" type="button">Sync now</button>
-      </div>
+  <header class="masthead">
+    <div>
+      <h1 id="title">Library</h1>
+      <div class="meta" id="lastrun">Loading…</div>
     </div>
-
-    <p class="lede" id="lede" aria-live="polite">Loading your library…</p>
-
-    <div class="gprogress">
-      <div class="gp-head"><b id="lib-pct">0% complete</b><span id="lib-sub">0 FLAC · 0 lossy · 0 synced lyrics</span></div>
-      <div class="gp-track lg" role="progressbar" aria-label="Library completion">
-        <div class="gp-seg flac" id="bar-flac" style="width:0%"></div>
-        <div class="gp-seg lossy" id="bar-lossy" style="width:0%"></div>
-      </div>
+    <div class="head-actions">
+      <button class="btn primary" id="syncbtn" type="button">Sync now</button>
     </div>
-
-    <div class="stats">
-      <div class="stat purple"><b id="st-flac">0</b><span>Lossless FLAC</span></div>
-      <div class="stat amber"><b id="st-lossy">0</b><span>Lossy copies</span></div>
-      <div class="stat cyan"><b id="st-lrc">0</b><span>Synced lyrics</span></div>
-      <div class="stat blue"><b id="st-total">0</b><span>Total tracks</span></div>
-    </div>
-  </section>
+  </header>
 
   <div id="banner" class="banner" role="alert" hidden></div>
 
-  <div id="prog" class="glass livecard" role="status" aria-live="polite" hidden>
-    <div class="gp-head"><b id="prog-title">Syncing…</b><span id="prog-counts"></span></div>
-    <div class="gp-track lg"><div class="gp-seg live" id="prog-fill" style="width:8%"></div></div>
+  <p class="lede" id="lede" aria-live="polite">Loading your library…</p>
+
+  <div id="prog" class="live" role="status" aria-live="polite" hidden>
+    <div class="live-head"><strong id="prog-title">Syncing…</strong><span class="meta" id="prog-counts"></span></div>
+    <div class="live-track"><div class="live-fill" id="prog-fill" style="width:0%"></div></div>
     <div class="live-sub" id="prog-sub"></div>
   </div>
 
-  <div class="glass strip-wrap">
-    <div class="strip" id="strip" role="group" aria-label="Every track in the playlist"></div>
-    <div class="chips" id="chips" role="group" aria-label="Filter tracks"></div>
+  <div class="strip-block">
+    <div class="strip-head">
+      <div class="legend" id="legend" aria-label="Status key"></div>
+    </div>
+    <div class="strip" id="strip" role="group" aria-label="Every track in the playlist, one cell per track"></div>
   </div>
 
   <nav class="tabs" role="tablist" aria-label="Sections">
-    <button role="tab" id="t-tracks" aria-selected="true" data-tab="tracks">Tracks</button>
-    <button role="tab" id="t-playlists" aria-selected="false" data-tab="playlists">Playlists</button>
-    <button role="tab" id="t-inbox" aria-selected="false" data-tab="inbox">Upload</button>
-    <button role="tab" id="t-log" aria-selected="false" data-tab="log">Activity</button>
+    <button role="tab" id="t-tracks" aria-selected="true" aria-controls="p-tracks" data-tab="tracks">Tracks</button>
+    <button role="tab" id="t-playlists" aria-selected="false" aria-controls="p-playlists" data-tab="playlists">Playlists</button>
+    <button role="tab" id="t-inbox" aria-selected="false" aria-controls="p-inbox" data-tab="inbox">Upload</button>
+    <button role="tab" id="t-log" aria-selected="false" aria-controls="p-log" data-tab="log">Activity</button>
   </nav>
 
   <section id="p-tracks" role="tabpanel" aria-labelledby="t-tracks">
-    <div class="tools">
-      <input type="search" class="input" id="q" placeholder="Search title, artist or album…" aria-label="Search tracks">
-      <button class="btn ghost sm" id="retryall" type="button" hidden></button>
+    <div class="toolbar">
+      <input type="search" class="input search" id="q" placeholder="Search title, artist or album" aria-label="Search tracks">
+      <button class="btn" id="retryall" type="button" hidden></button>
     </div>
-    <ul class="rows" id="rows"></ul>
-    <div class="more"><button class="btn ghost" id="showall" type="button" hidden></button></div>
+    <div class="filters" id="chips" role="group" aria-label="Filter tracks"></div>
+    <div class="table-wrap">
+      <table class="ledger" aria-label="Tracks">
+        <thead>
+          <tr>
+            <th class="col-pos">#</th>
+            <th class="col-track">Track</th>
+            <th class="col-album">Album</th>
+            <th class="col-fmt">Format</th>
+            <th class="col-src">Source</th>
+            <th class="col-status">Status</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div id="empty" class="empty" hidden></div>
+    <div class="more"><button class="btn" id="showall" type="button" hidden></button></div>
   </section>
 
-  <section id="p-playlists" class="stack" role="tabpanel" aria-labelledby="t-playlists" hidden>
-    <div class="glass card">
-      <h2>Your playlists</h2>
-      <p>Switch between saved Spotify playlists or add a new one. Each playlist can save into its own folder and <code>.m3u8</code> file inside <code>/music</code>.</p>
+  <section id="p-playlists" role="tabpanel" aria-labelledby="t-playlists" hidden>
+    <div class="section">
+      <h2>Saved playlists</h2>
+      <p>Switch between saved Spotify playlists or add another. Each playlist stores its own library folder and <code>.m3u8</code> file inside <code>/music</code>.</p>
       <div class="pl-list" id="pl-list"></div>
     </div>
 
-    <div class="glass card">
-      <h2>Add custom playlist</h2>
+    <div class="section">
+      <h2>Add playlist</h2>
       <div class="grid2">
-        <div class="field"><label for="pl-url">Spotify playlist URL or ID</label><input id="pl-url" class="input" placeholder="https://open.spotify.com/playlist/…"></div>
-        <div class="field"><label for="pl-name">Display name</label><input id="pl-name" class="input" placeholder="Night Drive"></div>
-        <div class="field"><label for="pl-lib">Save folder (inside /music)</label><input id="pl-lib" class="input" placeholder="/music/Night_Drive"></div>
+        <div class="field"><label for="pl-url">Spotify playlist URL or ID</label><input id="pl-url" class="input" placeholder="https://open.spotify.com/playlist/..."></div>
+        <div class="field"><label for="pl-name">Name</label><input id="pl-name" class="input" placeholder="Night Drive"></div>
+        <div class="field"><label for="pl-lib">Save folder (under /music)</label><input id="pl-lib" class="input" placeholder="/music/Night_Drive"></div>
         <div class="field"><label for="pl-m3u">Playlist .m3u8 file</label><input id="pl-m3u" class="input" placeholder="/music/Night_Drive/Night_Drive.m3u8"></div>
       </div>
-      <div class="actions"><button class="btn" id="pl-add-btn" type="button">Add &amp; activate playlist</button></div>
+      <div class="actions"><button class="btn primary" id="pl-add-btn" type="button">Add and activate</button></div>
     </div>
 
-    <div class="glass card">
-      <h2>Save paths &amp; pipeline</h2>
+    <div class="section">
+      <h2>Save paths and pipeline</h2>
       <div class="grid2">
         <div class="field"><label for="cfg-lib">Active library folder</label><input id="cfg-lib" class="input" placeholder="/music/Playlist"></div>
         <div class="field"><label for="cfg-m3u">Active .m3u8 playlist file</label><input id="cfg-m3u" class="input" placeholder="/music/Playlist/Playlist.m3u8"></div>
         <div class="field"><label for="cfg-inbox">Upload inbox folder</label><input id="cfg-inbox" class="input" placeholder="/music/_inbox"></div>
         <div class="field"><label for="cfg-slsk">Soulseek max tries per track (0–10)</label><input id="cfg-slsk" class="input" type="number" min="0" max="10" value="3"></div>
       </div>
-      <div class="toggles">
-        <label class="toggle"><span>spotdl backup</span><input type="checkbox" id="tg-fb"></label>
-        <label class="toggle"><span>YouTube recovery</span><input type="checkbox" id="tg-yt"></label>
-        <label class="toggle"><span>LRCLIB synced lyrics</span><input type="checkbox" id="tg-lrc"></label>
-        <label class="toggle"><span>MusicBrainz art fallback</span><input type="checkbox" id="tg-mb"></label>
-        <label class="toggle"><span>ReplayGain loudness</span><input type="checkbox" id="tg-rg"></label>
-        <label class="toggle"><span>24-bit hi-res upgrades</span><input type="checkbox" id="tg-hr"></label>
+      <div class="toggle-list">
+        <label class="toggle-row"><span>spotdl backup</span><input type="checkbox" id="tg-fb"></label>
+        <label class="toggle-row"><span>YouTube recovery (yt-dlp)</span><input type="checkbox" id="tg-yt"></label>
+        <label class="toggle-row"><span>LRCLIB synced lyrics</span><input type="checkbox" id="tg-lrc"></label>
+        <label class="toggle-row"><span>MusicBrainz artwork fallback</span><input type="checkbox" id="tg-mb"></label>
+        <label class="toggle-row"><span>ReplayGain loudness tags</span><input type="checkbox" id="tg-rg"></label>
+        <label class="toggle-row"><span>24-bit hi-res upgrades (backs up 16-bit to _replaced/)</span><input type="checkbox" id="tg-hr"></label>
       </div>
       <div class="actions">
-        <button class="btn" id="cfg-save-btn" type="button">Save paths &amp; settings</button>
-        <button class="btn ghost sm" id="hr-reset-btn" type="button">Re-check 16-bit queue</button>
+        <button class="btn primary" id="cfg-save-btn" type="button">Save paths and settings</button>
+        <button class="btn" id="hr-reset-btn" type="button">Re-check 16-bit queue</button>
       </div>
     </div>
   </section>
 
-  <section id="p-inbox" class="stack" role="tabpanel" aria-labelledby="t-inbox" hidden>
-    <div class="glass card">
-      <h2>Add your own files</h2>
-      <p>Got a track Soulseek couldn't find (Bandcamp purchase, CD rip, lossless master)? Open it in <b>Tracks</b> and tap <b>Use my own file</b>. It runs through the exact same safety checks before being filed in your library.</p>
-      <p>You can also drop files straight into your inbox folder on the server to match automatically on the next sync.</p>
+  <section id="p-inbox" role="tabpanel" aria-labelledby="t-inbox" hidden>
+    <div class="section">
+      <h2>Upload your own files</h2>
+      <p>For tracks Soulseek cannot find (Bandcamp purchases, CD rips, alternate masters), open the track in <strong>Tracks</strong> and select <strong>Use my own file</strong>. It goes through the same format, duration and decode checks before entering your library.</p>
+      <p>Files copied directly into the inbox folder on the server are matched by title and artist on the next sync.</p>
     </div>
-    <div class="glass card"><h3>Waiting to be filed</h3><ul class="filelist" id="inbox-wait"></ul></div>
-    <div class="glass card"><h3>Rejected</h3><ul class="filelist" id="inbox-rej"></ul></div>
+    <div class="section"><h3>Waiting to be filed</h3><ul class="filelist" id="inbox-wait"></ul></div>
+    <div class="section"><h3>Rejected</h3><ul class="filelist" id="inbox-rej"></ul></div>
   </section>
 
-  <section id="p-log" class="stack" role="tabpanel" aria-labelledby="t-log" hidden>
-    <div class="glass card">
-      <div class="actions" style="justify-content:space-between">
-        <div class="logpick" role="group" aria-label="Log source">
+  <section id="p-log" role="tabpanel" aria-labelledby="t-log" hidden>
+    <div class="section">
+      <div class="logbar">
+        <div class="seg" role="group" aria-label="Log source">
           <button type="button" data-logkind="main" aria-pressed="true">Sync log</button>
           <button type="button" data-logkind="sockseek" aria-pressed="false">Soulseek live log</button>
         </div>
         <div class="actions">
-          <span class="q" id="logwhen"></span>
-          <button class="btn ghost sm" id="logrefresh" type="button">Refresh</button>
+          <span class="meta" id="logwhen"></span>
+          <button class="btn" id="logrefresh" type="button">Refresh</button>
         </div>
       </div>
-      <pre class="log" id="log" tabindex="0" aria-label="Recent activity"></pre>
+      <pre class="log" id="log" tabindex="0" aria-label="Activity log"></pre>
     </div>
   </section>
 </div>
@@ -450,6 +448,7 @@ const FILTERS = [
   ['check', 'Worth a look', worth],
 ];
 const LABEL = {lossless: 'Lossless', lossy: 'Lossy', wait: 'Searching', gone: 'Needs help'};
+const SRC_LABEL = {soulseek: 'Soulseek', spotdl: 'spotdl', youtube_recovery: 'YouTube', inbox: 'Upload', existing: 'Library'};
 
 function toast(msg) {
   const el = $('#toast'); el.textContent = msg; el.classList.add('on');
@@ -459,168 +458,189 @@ function slug(s) { return (s || '').trim().replace(/[^A-Za-z0-9]+/g, '_').replac
 function when(epoch) {
   if (!epoch || epoch <= S.now) return 'at the next sync';
   const h = (epoch - S.now) / 3600;
-  return h < 1.5 ? 'within the hour' : h < 36 ? `in ~${Math.round(h)}h` : `in ~${Math.round(h / 24)}d`;
+  return h < 1.5 ? 'within the hour' : h < 36 ? `in about ${Math.round(h)} hours` : `in about ${Math.round(h / 24)} days`;
 }
 function plain(r) {
   if (!r) return '';
   let m;
-  if (/^infra:/.test(r)) return "Soulseek couldn't be reached, so this didn't count as a try.";
+  if (/^infra:/.test(r)) return 'Soulseek could not be reached, so this attempt was not counted.';
   if ((m = r.match(/^(fallback|inbox|upgrade|youtube): ?(.*)$/))) {
-    const lead = {fallback: 'Backup download failed: ', inbox: 'Your file was rejected: ', upgrade: 'Lossless upgrade found nothing new: ', youtube: 'YouTube recovery failed: '}[m[1]];
+    const lead = {fallback: 'Backup download failed: ', inbox: 'Uploaded file rejected: ', upgrade: 'Lossless upgrade found nothing new: ', youtube: 'YouTube recovery failed: '}[m[1]];
     return lead + plain(m[2]).replace(/^./, c => c.toLowerCase());
   }
-  if (/No search results|NO_RESULT/.test(r)) return 'Nobody on Soulseek is sharing a matching lossless file right now.';
-  if ((m = r.match(/different version \((.+)\)/))) return `Only found a ${m[1]} version, so it was skipped.`;
-  if ((m = r.match(/duration (.+)/))) return `Length didn't match Spotify (${m[1]}).`;
-  if (/not FLAC|not a valid FLAC|unreadable/.test(r)) return "File wasn't a valid FLAC.";
-  if (/decode error/.test(r)) return 'File was damaged or cut short.';
-  if (/lossy transcode/.test(r)) return 'Looked like a lossy track saved as FLAC.';
-  if (/not an upgrade/.test(r)) return "That file is lossy too, so it isn't an upgrade.";
+  if (/No search results|NO_RESULT/.test(r)) return 'No matching lossless file is currently shared on Soulseek.';
+  if ((m = r.match(/different version \((.+)\)/))) return `Only a ${m[1]} version was found, so it was skipped.`;
+  if ((m = r.match(/duration (.+)/))) return `Duration did not match Spotify (${m[1]}).`;
+  if (/not FLAC|not a valid FLAC|unreadable/.test(r)) return 'The file was not a valid FLAC.';
+  if (/decode error/.test(r)) return 'The file failed decoding and may be damaged or truncated.';
+  if (/lossy transcode/.test(r)) return 'The file appeared to be a lossy track saved as FLAC.';
+  if (/not an upgrade/.test(r)) return 'That file is lossy too, so it is not an upgrade.';
   return r.replace(/^VERIFY_FAILED: ?/, '');
 }
-function quality(t) {
-  if (kind(t) === 'lossless') return `<em>FLAC</em> ${t.bit_depth || 16}-bit · ${((t.sample_rate || 44100) / 1000).toFixed(1).replace(/\.0$/, '')} kHz`;
-  if (kind(t) === 'lossy') return `<em>${esc((t.codec || 'lossy').toUpperCase())}</em> ${t.bitrate_kbps || '?'} kbps`;
+function fmtMain(t) {
+  if (kind(t) === 'lossless') return `FLAC ${t.bit_depth || 16}-bit`;
+  if (kind(t) === 'lossy') return (t.codec || 'lossy').toUpperCase();
+  return '—';
+}
+function fmtSub(t) {
+  if (kind(t) === 'lossless') return `${((t.sample_rate || 44100) / 1000).toFixed(1).replace(/\.0$/, '')} kHz`;
+  if (kind(t) === 'lossy') return `${t.bitrate_kbps || '?'} kbps`;
   return '';
 }
 function note(t) {
   const k = kind(t), L = S.limits;
   if (k === 'wait') {
-    if (t.slsk_attempts >= L.soulseek) return `Backup try ${t.fallback_attempts + 1}/${L.fallback}`;
-    return t.slsk_attempts ? `Soulseek try ${t.slsk_attempts + 1}/${L.soulseek} ${when(t.next_attempt_at)}` : 'Queued for first search';
+    if (t.slsk_attempts >= L.soulseek) return `Backup try ${t.fallback_attempts + 1} of ${L.fallback}`;
+    return t.slsk_attempts ? `Try ${t.slsk_attempts + 1} of ${L.soulseek}, ${when(t.next_attempt_at)}` : 'Queued';
   }
-  if (k === 'gone') return 'Out of automatic tries';
-  if (k === 'lossy') return `Retrying FLAC ${when(t.next_attempt_at)}`;
-  return t.lyrics_status === 'VERIFIED' ? 'Synced lyrics ready' : (worth(t) ? 'Worth a look' : '');
+  if (k === 'gone') return 'No tries left';
+  if (k === 'lossy') return `Upgrade check ${when(t.next_attempt_at)}`;
+  return t.lyrics_status === 'VERIFIED' ? 'Synced lyrics' : (worth(t) ? 'Worth a look' : '');
 }
 function hints(t) {
   const h = [], f = t.flags || '';
-  if (t.source === 'spotdl' || t.source === 'youtube_recovery') h.push('Came from YouTube (lossy). Keeps retrying Soulseek for a lossless FLAC every 14 days.');
-  else if (kind(t) === 'lossy') h.push('This is a lossy file.');
-  if (/length_off/.test(f)) h.push(`Runs ${Math.abs(t.duration_delta).toFixed(1)}s ${t.duration_delta > 0 ? 'longer' : 'shorter'} than Spotify (possible alternate edit/master).`);
-  if (/suspect_transcode/.test(f)) h.push('High frequencies roll off sharply — might be a lossy file saved as FLAC.');
+  if (t.source === 'spotdl' || t.source === 'youtube_recovery') h.push('Sourced from YouTube (lossy). It will keep retrying Soulseek for a lossless FLAC.');
+  else if (kind(t) === 'lossy') h.push('This copy is lossy and may lose detail relative to lossless audio.');
+  if (/length_off/.test(f)) h.push(`Runs ${Math.abs(t.duration_delta).toFixed(1)} s ${t.duration_delta > 0 ? 'longer' : 'shorter'} than Spotify, which may mean a different edit or remaster.`);
+  if (/suspect_transcode/.test(f)) h.push('High frequencies roll off sharply, suggesting a lossy source saved as FLAC.');
   if (/forced/.test(f)) h.push('Added manually with safety checks skipped.');
   if (t.lufs != null) {
     const d = t.lufs - (-14);
     if (Math.abs(d) >= 2) h.push(`Measures ${t.lufs.toFixed(1)} LUFS (${Math.abs(d).toFixed(0)} dB ${d > 0 ? 'louder' : 'quieter'} than Spotify without ReplayGain).`);
   }
-  if (t.art_state === 'none') h.push('No artwork available.');
-  if (t.art_state === 'failed') h.push('Artwork download failed; will retry next sync.');
-  if (!h.length && kind(t) !== 'wait' && kind(t) !== 'gone') h.push('Verified clean — nothing unusual detected.');
+  if (t.art_state === 'none') h.push('No artwork was found for this track.');
+  if (t.art_state === 'failed') h.push('Artwork download failed and will retry on the next sync.');
+  if (!h.length && kind(t) !== 'wait' && kind(t) !== 'gone') h.push('No issues detected. A different master can still sound slightly different and cannot be detected automatically.');
   return h;
 }
 function factsFor(t) {
   const rows = [];
   const add = (k, v) => v && rows.push(`<dt>${k}</dt><dd>${v}</dd>`);
-  add('From', {soulseek: 'Soulseek', spotdl: 'YouTube (spotdl backup)', youtube_recovery: 'YouTube (yt-dlp recovery)', inbox: 'Uploaded file', existing: 'Already in library'}[t.source] || '');
-  add('Format', quality(t));
+  add('Source', {soulseek: 'Soulseek', spotdl: 'YouTube (spotdl backup)', youtube_recovery: 'YouTube (yt-dlp recovery)', inbox: 'Uploaded file', existing: 'Already in library'}[t.source] || '');
+  if (kind(t) === 'lossless' || kind(t) === 'lossy') add('Format', `${esc(fmtMain(t))} · ${esc(fmtSub(t))}`);
   if (t.duration_delta != null && kind(t) !== 'wait' && kind(t) !== 'gone') add('Length vs Spotify', `${t.duration_delta > 0 ? '+' : ''}${t.duration_delta.toFixed(1)} s`);
   if (t.lufs != null) add('Loudness', `${t.lufs.toFixed(1)} LUFS`);
   add('Artwork', {embedded: 'Embedded', none: 'None found', failed: 'Failed'}[t.art_state] || '');
-  add('Lyrics', {VERIFIED: 'Synced (.lrc)', NOT_FOUND: 'Not found on LRCLIB', NO_SYNCED: 'No synced lyrics', RETRY: 'Will retry'}[t.lyrics_status] || '');
+  add('Lyrics', {VERIFIED: 'Synced (.lrc)', NOT_FOUND: 'Not found on LRCLIB (rechecks in 30d)', NO_SYNCED: 'No synced lyrics (rechecks in 30d)', RETRY: 'Will retry'}[t.lyrics_status] || '');
   if (kind(t) === 'lossless') {
     const tb = (S.limits && S.limits.hires_bit_depth) || 24, hm = (S.limits && S.limits.hires_attempts) || 3;
-    const hr = (t.bit_depth || 0) >= tb ? `${t.bit_depth}-bit ✓`
+    const hr = (t.bit_depth || 0) >= tb ? `${t.bit_depth}-bit`
              : t.hires_done ? `Kept ${t.bit_depth || 16}-bit (${t.hires_attempts || 0}/${hm} checked)`
-             : `Checking for ${tb}-bit (${t.hires_attempts || 0}/${hm})`;
+             : `Queued for ${tb}-bit check (${t.hires_attempts || 0}/${hm})`;
     add('Hi-res', hr);
   }
-  if (kind(t) === 'wait' || kind(t) === 'gone') add('Tries', `${t.slsk_attempts} Soulseek · ${t.fallback_attempts} backup`);
+  if (kind(t) === 'wait' || kind(t) === 'gone') add('Attempts', `${t.slsk_attempts} Soulseek, ${t.fallback_attempts} backup`);
   return rows.join('');
 }
-function artHTML(t) {
+function thumbHTML(t) {
   return t.status.startsWith('COMPLETE') && t.art_state !== 'none'
-    ? `<img class="art" loading="lazy" alt="" src="/api/art/${esc(t.id)}" onerror="this.outerHTML='<span class=\\'art\\'>${esc((t.title || '?')[0])}</span>'">`
-    : `<span class="art" aria-hidden="true">${esc((t.title || '?')[0])}</span>`;
+    ? `<img class="thumb" loading="lazy" alt="" src="/api/art/${esc(t.id)}" onerror="this.outerHTML='<span class=\\'thumb\\' aria-hidden=\\'true\\'>${esc((t.title || '?')[0])}</span>'">`
+    : `<span class="thumb" aria-hidden="true">${esc((t.title || '?')[0])}</span>`;
 }
 function rowHTML(t) {
-  const k = kind(t), open = openId === t.id, why = plain(t.last_reason), hs = hints(t);
-  return `<li class="row" data-id="${esc(t.id)}">
-    <button class="rowhead" type="button" aria-expanded="${open}" aria-controls="d-${esc(t.id)}">
-      ${artHTML(t)}
-      <span class="who"><b>${esc(t.title)}</b><span>${esc(t.artist)} &middot; ${esc(t.album)}</span></span>
-      <span class="state"><span class="cell ${k}"></span>${LABEL[k]}</span>
-      <span class="q">${quality(t) ? quality(t) + '<br>' : ''}${esc(note(t))}</span>
-    </button>
-    <div class="detail" id="d-${esc(t.id)}" ${open ? '' : 'hidden'}>
-      ${why ? `<div><h3>What happened</h3><p>${esc(why)}</p></div>` : ''}
-      ${hs.length ? `<div><h3>Details</h3><ul>${hs.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
-      <dl class="facts">${factsFor(t)}</dl>
-      <div class="actions">
-        <button class="btn ghost sm" type="button" data-act="retry">Search again</button>
-        <button class="btn ghost sm" type="button" data-act="pick">Use my own file</button>
-        <label class="opt"><input type="checkbox" data-role="force"> Skip safety checks</label>
-        <input type="file" data-role="file" accept=".flac,.m4a,.mp3,.opus,.ogg,.wav,audio/*" hidden>
+  const k = kind(t), open = openId === t.id;
+  let html = `<tr class="trow" data-id="${esc(t.id)}" aria-expanded="${open}">
+    <td class="col-pos">${esc(t.position)}</td>
+    <td class="col-track">
+      <button class="rowbtn" type="button" aria-expanded="${open}" aria-controls="d-${esc(t.id)}">
+        ${thumbHTML(t)}
+        <span class="track-text">
+          <span class="track-title" title="${esc(t.title)}">${esc(t.title)}</span>
+          <span class="track-artist" title="${esc(t.artist)}">${esc(t.artist)}</span>
+        </span>
+      </button>
+    </td>
+    <td class="col-album"><span class="trunc" title="${esc(t.album)}">${esc(t.album)}</span></td>
+    <td class="col-fmt"><span class="fmt-main">${esc(fmtMain(t))}</span><span class="fmt-sub">${esc(fmtSub(t) || note(t))}</span></td>
+    <td class="col-src">${esc(SRC_LABEL[t.source] || '—')}</td>
+    <td class="col-status"><span class="status-cell ${k}"><span class="glyph ${k}" aria-hidden="true"></span>${LABEL[k]}</span></td>
+  </tr>`;
+  if (open) {
+    const why = plain(t.last_reason), hs = hints(t);
+    html += `<tr class="drow" data-for="${esc(t.id)}"><td colspan="6">
+      <div class="detail" id="d-${esc(t.id)}">
+        ${why ? `<div><h3>What happened</h3><p>${esc(why)}</p></div>` : ''}
+        ${hs.length ? `<div><h3>${k === 'wait' || k === 'gone' ? 'Notes' : 'Why it may sound different from Spotify'}</h3><ul>${hs.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+        <dl class="facts">${factsFor(t)}</dl>
+        <div class="actions">
+          <button class="btn" type="button" data-act="retry">Search again</button>
+          <button class="btn" type="button" data-act="pick">Use my own file</button>
+          <label class="checkline"><input type="checkbox" data-role="force"> Skip safety checks</label>
+          <input type="file" data-role="file" accept=".flac,.m4a,.mp3,.opus,.ogg,.wav,audio/*" hidden>
+        </div>
       </div>
-    </div>
-  </li>`;
+    </td></tr>`;
+  }
+  return html;
 }
 
 function render() {
   if (!S) return;
   const T = S.tracks;
   $('#title').textContent = S.title || 'Library';
-  document.title = (S.title || 'Library') + ' · musicsync';
+  document.title = (S.title || 'Library') + ' — musicsync';
   const nxt = S.next_run ? ' · next ' + new Date(S.next_run * 1000).toLocaleString([], {weekday: 'short', hour: '2-digit', minute: '2-digit'}) : '';
-  $('#lastrun').textContent = S.running ? 'Syncing right now…' : (S.last_run ? 'Last sync ' + S.last_run.slice(0, 16) : 'Not synced yet') + nxt;
+  $('#lastrun').textContent = S.running ? 'Syncing now' : (S.last_run ? 'Last sync ' + S.last_run.slice(0, 16) : 'Not synced yet') + nxt;
   const sb = $('#syncbtn'); sb.disabled = S.running; sb.textContent = S.running ? 'Syncing…' : 'Sync now';
 
   const n = k => T.filter(t => kind(t) === k).length;
-  const flacN = n('lossless'), lossyN = n('lossy'), goneN = n('gone'), waitN = n('wait');
+  const flacN = n('lossless'), lossyN = n('lossy'), waitN = n('wait'), goneN = n('gone');
   const lrcN = T.filter(t => t.lyrics_status === 'VERIFIED').length;
-  const inLib = flacN + lossyN, tot = T.length || 1;
-  $('#st-flac').textContent = flacN;
-  $('#st-lossy').textContent = lossyN;
-  $('#st-lrc').textContent = lrcN;
-  $('#st-total').textContent = T.length;
-  $('#bar-flac').style.width = (T.length ? flacN / tot * 100 : 0) + '%';
-  $('#bar-lossy').style.width = (T.length ? lossyN / tot * 100 : 0) + '%';
-  $('#lib-pct').textContent = `${T.length ? Math.round(inLib / tot * 100) : 0}% synced`;
-  $('#lib-sub').textContent = `${flacN} FLAC · ${lossyN} lossy · ${lrcN} synced lyrics`;
-
+  const inLib = flacN + lossyN;
   if (!T.length) {
-    $('#lede').textContent = 'Nothing synced yet — tap Sync now to pull in your playlist.';
+    $('#lede').textContent = 'No tracks recorded yet. Select Sync now to read your playlist.';
   } else {
-    const tail = goneN ? `${goneN} ${goneN === 1 ? 'needs' : 'need'} your help.`
-               : waitN ? `${waitN} still searching.` : 'Everything is in your library.';
-    $('#lede').textContent = `${inLib} of ${T.length} tracks are ready. ${tail}`;
+    const tail = goneN ? ` ${goneN} ${goneN === 1 ? 'needs' : 'need'} your help.`
+               : waitN ? ` ${waitN} still searching.` : ' Nothing is missing.';
+    const lyr = lrcN ? ` ${lrcN} with synced lyrics.` : '';
+    $('#lede').textContent = `${inLib} of ${T.length} tracks are in your library.` + tail + lyr;
   }
 
   const pr = S.progress, pEl = $('#prog');
   if (S.running && pr) {
     pEl.hidden = false;
     const labels = {soulseek: 'Soulseek FLAC batch', hires: '24-bit hi-res upgrade check', spotdl: 'spotdl backup', youtube: 'YouTube recovery',
-                    art: 'Fetching album art', loudness: 'Tagging ReplayGain', lyrics: 'Syncing lyrics', starting: 'Starting sync…'};
-    $('#prog-title').textContent = labels[pr.stage] || 'Syncing…';
+                    art: 'Fetching album art', loudness: 'Tagging ReplayGain', lyrics: 'Syncing lyrics', starting: 'Starting sync'};
+    $('#prog-title').textContent = labels[pr.stage] || 'Syncing';
     if ((pr.stage === 'soulseek' || pr.stage === 'hires') && pr.total) {
       const done = pr.succeeded + pr.failed;
       const pct = Math.min(100, Math.round(done / pr.total * 100));
       $('#prog-counts').textContent = `${pr.succeeded} FLAC · ${pr.failed} missed · ${done} / ${pr.total} (${pct}%)`;
-      $('#prog-fill').style.width = Math.max(4, pct) + '%';
-      $('#prog-sub').textContent = pr.current ? `${pr.state === 'downloading' ? 'Downloading' : 'Searching'}: ${pr.current}` : 'Waiting for peers…';
+      $('#prog-fill').style.width = pct + '%';
+      $('#prog-sub').textContent = pr.current ? `${pr.state === 'downloading' ? 'Downloading' : 'Searching'}: ${pr.current}` : 'Waiting for peers.';
     } else {
-      $('#prog-counts').textContent = 'Active';
+      $('#prog-counts').textContent = 'Running';
       $('#prog-fill').style.width = '100%';
-      $('#prog-sub').textContent = pr.stage === 'soulseek' ? 'Connecting to Soulseek daemon…' : 'Open Activity for live logs.';
+      $('#prog-sub').textContent = pr.stage === 'soulseek' ? 'Connecting to Soulseek daemon.' : 'See Activity for details.';
     }
   } else {
     pEl.hidden = true;
   }
 
+  $('#legend').innerHTML = [
+    ['lossless', 'Lossless', flacN],
+    ['lossy', 'Lossy', lossyN],
+    ['wait', 'Searching', waitN],
+    ['gone', 'Needs help', goneN],
+  ].map(([k, l, c]) => `<span class="legend-item"><span class="glyph ${k}" aria-hidden="true"></span>${l} <b>${c}</b></span>`).join('');
+
   const pred = FILTERS.find(f => f[0] === filter)[2];
   const q = query.trim().toLowerCase();
   const match = t => pred(t) && (!q || `${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(q));
-  $('#strip').innerHTML = T.map(t => `<button type="button" class="cell ${kind(t)}${(filter !== 'all' || q) && !match(t) ? ' dim' : ''}${openId === t.id ? ' sel' : ''}" data-id="${esc(t.id)}" title="${esc(t.title + ' – ' + t.artist + ': ' + LABEL[kind(t)])}" aria-label="${esc(t.title)}"></button>`).join('');
+  $('#strip').innerHTML = T.map(t => `<button type="button" class="cell ${kind(t)}${(filter !== 'all' || q) && !match(t) ? ' dim' : ''}${openId === t.id ? ' sel' : ''}" data-id="${esc(t.id)}" title="${esc(t.position + '. ' + t.title + ' — ' + t.artist + ': ' + LABEL[kind(t)])}" aria-label="${esc(t.title + ', ' + LABEL[kind(t)])}"></button>`).join('');
   $('#chips').innerHTML = FILTERS.filter(f => f[0] === 'all' || T.some(f[2])).map(f => {
     const c = T.filter(f[2]).length, k = ['lossless', 'lossy', 'wait', 'gone'].includes(f[0]) ? f[0] : '';
-    return `<button class="chip" type="button" data-filter="${f[0]}" aria-pressed="${filter === f[0]}">${k ? `<span class="cell ${k}"></span>` : ''}${f[1]} <b>${c}</b></button>`;
+    return `<button class="chip" type="button" data-filter="${f[0]}" aria-pressed="${filter === f[0]}">${k ? `<span class="glyph ${k}" aria-hidden="true"></span>` : ''}${f[1]} <b>${c}</b></button>`;
   }).join('');
 
   const list = T.filter(match);
   const shown = showAll ? list : list.slice(0, LIMIT);
-  $('#rows').innerHTML = shown.length ? shown.map(rowHTML).join('') : `<li class="empty">${T.length ? 'No tracks match your filter.' : 'Your playlist tracks will appear here after the first sync.'}</li>`;
+  $('#rows').innerHTML = shown.map(rowHTML).join('');
+  const empty = $('#empty');
+  empty.hidden = shown.length > 0;
+  empty.textContent = T.length ? 'No tracks match the current filter.' : 'No tracks loaded yet.';
   const sa = $('#showall'); sa.hidden = showAll || list.length <= LIMIT; sa.textContent = `Show all ${list.length} tracks`;
-  const ra = $('#retryall'); ra.hidden = !goneN; ra.textContent = `Retry all ${goneN}`;
+  const ra = $('#retryall'); ra.hidden = !goneN; ra.textContent = `Search again for all ${goneN}`;
 }
 
 function renderPlaylists() {
@@ -630,16 +650,16 @@ function renderPlaylists() {
     const isAct = p.id === active;
     return `<div class="pl-item${isAct ? ' active' : ''}" data-plid="${esc(p.id)}">
       <div class="pl-info">
-        <b>${esc(p.name)} ${isAct ? '<span class="pill-tag">Active</span>' : ''}</b>
-        <span>ID: ${esc(p.id)}</span>
-        <span>${esc(p.library)} &rarr; ${esc(p.playlist_file)}</span>
+        <div class="pl-name">${esc(p.name)} ${isAct ? '<span class="pl-tag">Active</span>' : ''}</div>
+        <div class="pl-sub">${esc(p.id)}</div>
+        <div class="pl-sub">${esc(p.library)} → ${esc(p.playlist_file)}</div>
       </div>
       <div class="actions">
-        ${isAct ? '' : `<button class="btn ghost sm" type="button" data-act="switch-pl">Use</button>`}
+        ${isAct ? '' : '<button class="btn" type="button" data-act="switch-pl">Use</button>'}
         <button class="btn danger" type="button" data-act="del-pl">Remove</button>
       </div>
     </div>`;
-  }).join('') : '<div class="empty">No saved playlists yet. Add one below!</div>';
+  }).join('') : '<div class="empty">No saved playlists yet. Add one below.</div>';
   $('#cfg-lib').value = CFG_UI.paths.library || '';
   $('#cfg-m3u').value = CFG_UI.paths.playlist_file || '';
   $('#cfg-inbox').value = CFG_UI.paths.inbox || '';
@@ -649,7 +669,7 @@ function renderPlaylists() {
   $('#tg-lrc').checked = !!CFG_UI.features.lyrics_enabled;
   $('#tg-mb').checked = !!CFG_UI.features.art_mb_fallback;
   $('#tg-rg').checked = !!CFG_UI.features.loudness_enabled;
-  $('#tg-hr').checked = CFG_UI.features.hires_upgrade_enabled !== false;
+  $('#tg-hr').checked = !!CFG_UI.features.hires_upgrade_enabled;
 }
 
 async function api(path, opts = {}) {
@@ -659,31 +679,32 @@ async function api(path, opts = {}) {
 }
 async function loadSettings() {
   try { CFG_UI = await (await api('/api/settings')).json(); renderPlaylists(); }
-  catch (e) { toast("Couldn't load playlist settings: " + e.message); }
+  catch (e) { toast('Could not load playlist settings: ' + e.message); }
 }
 async function load() {
   clearTimeout(timer);
   try {
     const s = await (await api('/api/state')).json();
     const st = s.setup || {}, warns = [];
-    if (st.source_type === 'spotify' && !st.spotify_token) warns.push('Spotify is not logged in yet. Run: docker exec -it musicsync python /app/musicsync.py spotify-auth');
-    if (st.soulseek_configured === false) warns.push('Soulseek login (SLSK_USER / SLSK_PASS) is empty — add it to enable FLAC downloads.');
-    if (warns.length) { $('#banner').hidden = false; $('#banner').className = 'banner warn'; $('#banner').textContent = warns.join(' '); }
-    else $('#banner').hidden = true;
+    if (st.source_type === 'spotify' && !st.spotify_token) warns.push('Spotify is not signed in. Run: docker compose run --rm musicsync spotify-auth');
+    if (st.soulseek_configured === false) warns.push('Soulseek credentials (SLSK_USER and SLSK_PASS) are empty. Add them to enable FLAC downloads.');
+    const bn = $('#banner');
+    if (warns.length) { bn.hidden = false; bn.className = 'banner warn'; bn.textContent = warns.join(' '); }
+    else bn.hidden = true;
     const key = JSON.stringify([s.title, s.tracks, s.running, s.progress, s.last_run, s.inbox, s.setup]);
     S = s;
     if (key !== lastKey) { lastKey = key; render(); }
     if (tab === 'inbox') loadInbox();
     if (tab === 'log' && s.running) loadLog();
   } catch (e) {
-    $('#banner').hidden = false; $('#banner').className = 'banner'; $('#banner').textContent = "Can't reach musicsync. Retrying…";
+    const bn = $('#banner'); bn.hidden = false; bn.className = 'banner'; bn.textContent = 'Cannot reach the music server. Check the container and retry.';
   }
   timer = setTimeout(load, S && S.running ? 4000 : 25000);
 }
 async function loadInbox() {
   try {
     const d = await (await api('/api/inbox')).json();
-    const li = a => a.length ? a.map(f => `<li>${esc(f.name)} <span class="q">${f.mb} MB</span></li>`).join('') : '<li class="q">Nothing here.</li>';
+    const li = a => a.length ? a.map(f => `<li>${esc(f.name)} <span class="meta">${f.mb} MB</span></li>`).join('') : '<li class="meta">Nothing here.</li>';
     $('#inbox-wait').innerHTML = li(d.waiting); $('#inbox-rej').innerHTML = li(d.rejected);
   } catch (_) {}
 }
@@ -694,11 +715,15 @@ async function loadLog() {
     el.textContent = t || (logKind === 'sockseek' ? 'No Soulseek batch log yet.' : 'No activity yet.');
     el.scrollTop = el.scrollHeight;
     $('#logwhen').textContent = 'Updated ' + new Date().toLocaleTimeString();
-  } catch (_) { $('#log').textContent = "Couldn't load the log."; }
+  } catch (_) { $('#log').textContent = 'Could not load the activity log.'; }
 }
 function setTab(name) {
   tab = name;
-  for (const b of document.querySelectorAll('[data-tab]')) b.setAttribute('aria-selected', String(b.dataset.tab === name));
+  for (const b of document.querySelectorAll('[data-tab]')) {
+    const on = b.dataset.tab === name;
+    b.setAttribute('aria-selected', String(on));
+    b.tabIndex = on ? 0 : -1;
+  }
   for (const k of ['tracks', 'playlists', 'inbox', 'log']) $('#p-' + k).hidden = k !== name;
   if (name === 'playlists') loadSettings();
   if (name === 'inbox') loadInbox();
@@ -708,13 +733,13 @@ function upload(id, file, force) {
   const xhr = new XMLHttpRequest();
   xhr.open('POST', `/api/upload?id=${encodeURIComponent(id)}&force=${force ? 1 : 0}&name=${encodeURIComponent(file.name)}`);
   xhr.setRequestHeader('X-Requested-With', 'musicsync');
-  xhr.upload.onprogress = e => { if (e.lengthComputable) toast(`Uploading ${file.name}… ${Math.round(e.loaded / e.total * 100)}%`); };
+  xhr.upload.onprogress = e => { if (e.lengthComputable) toast(`Uploading ${file.name}: ${Math.round(e.loaded / e.total * 100)}%`); };
   xhr.onload = () => {
     let d = {}; try { d = JSON.parse(xhr.responseText); } catch (_) {}
-    if (xhr.status === 200) { toast('Uploaded! Checking file now.'); setTimeout(load, 1200); }
+    if (xhr.status === 200) { toast('Uploaded. Checking the file.'); setTimeout(load, 1200); }
     else toast(d.error || 'Upload failed.');
   };
-  xhr.onerror = () => toast('Upload failed.');
+  xhr.onerror = () => toast('Upload failed. Check your connection.');
   xhr.send(file);
 }
 
@@ -725,6 +750,16 @@ $('#pl-name').addEventListener('input', e => {
 });
 $('#pl-lib').addEventListener('input', () => { $('#pl-lib').dataset.touched = '1'; });
 $('#pl-m3u').addEventListener('input', () => { $('#pl-m3u').dataset.touched = '1'; });
+
+document.addEventListener('keydown', e => {
+  const tb = e.target.closest('[data-tab]');
+  if (!tb || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+  const all = [...document.querySelectorAll('[data-tab]')];
+  const i = all.indexOf(tb);
+  const next = all[(i + (e.key === 'ArrowRight' ? 1 : -1) + all.length) % all.length];
+  next.focus();
+  setTab(next.dataset.tab);
+});
 
 document.addEventListener('click', async e => {
   const t = e.target;
@@ -739,35 +774,35 @@ document.addEventListener('click', async e => {
   const cell = t.closest('#strip .cell');
   if (cell) {
     openId = cell.dataset.id; filter = 'all'; query = ''; $('#q').value = ''; showAll = true; setTab('tracks'); render();
-    const li = document.querySelector(`.row[data-id="${CSS.escape(openId)}"]`); if (li) li.scrollIntoView({block: 'center'});
+    const tr = document.querySelector(`tr.trow[data-id="${CSS.escape(openId)}"]`); if (tr) tr.scrollIntoView({block: 'center'});
     return;
   }
-  const head = t.closest('.rowhead');
-  if (head) { const id = head.parentElement.dataset.id; openId = openId === id ? null : id; return render(); }
-  const row = t.closest('.row'), id = row && row.dataset.id;
+  const rb = t.closest('.rowbtn');
+  if (rb) { const id = rb.closest('tr.trow').dataset.id; openId = openId === id ? null : id; return render(); }
+  const drow = t.closest('tr.drow'), id = drow && drow.dataset.for;
   const plItem = t.closest('.pl-item'), plid = plItem && plItem.dataset.plid;
   const act = t.closest('[data-act]');
   if (act && id) {
     if (act.dataset.act === 'retry') {
-      try { await api('/api/retry', {method: 'POST', body: JSON.stringify({id})}); toast('Queued for next sync.'); load(); } catch (err) { toast(err.message); }
-    } else if (act.dataset.act === 'pick') { row.querySelector('[data-role=file]').click(); }
+      try { await api('/api/retry', {method: 'POST', body: JSON.stringify({id})}); toast('Queued for the next sync.'); load(); } catch (err) { toast(err.message); }
+    } else if (act.dataset.act === 'pick') { drow.querySelector('[data-role=file]').click(); }
     return;
   }
   if (act && plid) {
     try {
       if (act.dataset.act === 'switch-pl') {
         CFG_UI = await (await api('/api/settings', {method: 'POST', body: JSON.stringify({switch_playlist_id: plid})})).json();
-        toast('Switched playlist! Tap Sync now to pull it.');
+        toast('Switched playlist. Select Sync now to pull it.');
       } else if (act.dataset.act === 'del-pl') {
         CFG_UI = await (await api('/api/settings', {method: 'POST', body: JSON.stringify({remove_playlist_id: plid})})).json();
-        toast('Removed playlist.');
+        toast('Playlist removed.');
       }
       renderPlaylists(); lastKey = ''; load();
     } catch (err) { toast(err.message); }
     return;
   }
   if (t.id === 'syncbtn') {
-    try { const r = await (await api('/api/run', {method: 'POST', body: '{}'})).json(); toast(r.result === 'already-running' ? 'Already syncing.' : 'Sync started!'); load(); } catch (err) { toast(err.message); }
+    try { const r = await (await api('/api/run', {method: 'POST', body: '{}'})).json(); toast(r.result === 'already-running' ? 'A sync is already running.' : 'Sync started.'); load(); } catch (err) { toast(err.message); }
   } else if (t.id === 'retryall') {
     try { const r = await (await api('/api/retry', {method: 'POST', body: JSON.stringify({all: true})})).json(); toast(`Queued ${r.reopened} tracks.`); load(); } catch (err) { toast(err.message); }
   } else if (t.id === 'pl-add-btn') {
@@ -784,7 +819,7 @@ document.addEventListener('click', async e => {
       $('#pl-url').value = ''; $('#pl-name').value = ''; $('#pl-lib').value = ''; $('#pl-m3u').value = '';
       delete $('#pl-lib').dataset.touched; delete $('#pl-m3u').dataset.touched;
       renderPlaylists(); lastKey = ''; load();
-      toast('Playlist added & activated!');
+      toast('Playlist added and activated.');
     } catch (err) { toast(err.message); }
   } else if (t.id === 'cfg-save-btn') {
     try {
@@ -802,7 +837,7 @@ document.addEventListener('click', async e => {
       };
       CFG_UI = await (await api('/api/settings', {method: 'POST', body: JSON.stringify(body)})).json();
       renderPlaylists(); lastKey = ''; load();
-      toast('Saved paths & pipeline settings!');
+      toast('Saved paths and settings.');
     } catch (err) { toast(err.message); }
   } else if (t.id === 'hr-reset-btn') {
     try { const r = await (await api('/api/hires-reset', {method: 'POST', body: '{}'})).json(); toast(`Re-opened ${r.reopened} 16-bit track(s) for 24-bit checks.`); load(); } catch (err) { toast(err.message); }
@@ -811,7 +846,7 @@ document.addEventListener('click', async e => {
 });
 document.addEventListener('change', e => {
   const f = e.target.closest('[data-role=file]');
-  if (f && f.files[0]) { const row = f.closest('.row'); upload(row.dataset.id, f.files[0], row.querySelector('[data-role=force]').checked); f.value = ''; }
+  if (f && f.files[0]) { const drow = f.closest('tr.drow'); upload(drow.dataset.for, f.files[0], drow.querySelector('[data-role=force]').checked); f.value = ''; }
 });
 $('#q').addEventListener('input', e => { query = e.target.value; showAll = false; render(); });
 load();
