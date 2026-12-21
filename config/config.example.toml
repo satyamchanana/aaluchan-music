@@ -24,7 +24,7 @@ concurrent_searches = 1
 search_timeout_ms   = 20000  # 5s default cuts off peers before they reply
 use_daemon          = true   # persistent sockseek daemon during each batch
 daemon_port         = 5030
-extra_args          = ["--remove-ft", "--pref-min-bitdepth", "24", "--pref-max-samplerate", "192000"]
+extra_args          = ["--remove-ft"]
 
 [fallback]
 enabled      = true
@@ -41,11 +41,12 @@ enabled      = true         # lossy backup copies keep looking for a FLAC
 every_days   = 14
 
 [hires_upgrade]
-enabled          = true     # check existing 16-bit FLACs for real 24-bit upgrades without deleting them
+enabled          = false    # opt-in: check existing 16-bit FLACs for 24-bit upgrades (originals backed up to _replaced/ for 30d)
 target_bit_depth = 24
 max_attempts     = 3        # take off the list after 3 runs if no higher copy is found
 every_days       = 7
 max_per_run      = 40
+backup_days      = 30
 
 [verify]
 length_tol        = 3

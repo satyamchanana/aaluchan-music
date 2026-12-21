@@ -271,15 +271,35 @@ def read_progress(running: bool) -> dict | None:
     if sk and sk.exists() and (out["stage"] in ("soulseek", "hires") or run_start_mtime):
         try:
             if out["stage"] in ("soulseek", "hires") and f"[{out['stage']}] got " not in tail and "got " not in tail.split(f"[{out['stage']}]")[-1]:
-                text = sk.read_text(encoding="utf-8", errors="replace")
-                m_tot = re.search(r"\[cli\]\s+Downloading\s+(\d+)\s+tracks:", text)
-                if m_tot:
-                    out["total"] = int(m_tot.group(1))
-                out["succeeded"] = len(re.findall(r"SongJob:\s+succeeded:", text))
-                out["failed"] = len(re.findall(r"SongJob:\s+failed\b", text))
+                # Incrementally scan only new bytes appended since last poll (avoids re-reading huge logs).
+                cache = getattr(read_progress, "_cache", {})
+                st = sk.stat()
+                key = str(sk)
+                prev = cache.get(key)
+                if prev and prev["size"] <= st.st_size:
+                    pos, tot, succ, fail = prev["size"], prev["total"], prev["succeeded"], prev["failed"]
+                else:
+                    pos, tot, succ, fail = 0, out["total"], 0, 0
+                with open(sk, "rb") as f:
+                    if st.st_size > pos:
+                        f.seek(pos)
+                        chunk = f.read().decode("utf-8", "replace")
+                        m_tot = re.search(r"\[cli\]\s+Downloading\s+(\d+)\s+tracks:", chunk)
+                        if m_tot:
+                            tot = int(m_tot.group(1))
+                        succ += len(re.findall(r"SongJob:\s+succeeded:", chunk))
+                        fail += len(re.findall(r"SongJob:\s+failed\b", chunk))
+                    # Read only the last 32 KB for the active track status line.
+                    f.seek(max(0, st.st_size - 32_768))
+                    tail_lines = f.read().decode("utf-8", "replace").splitlines()[-40:]
+                cache[key] = {"size": st.st_size, "total": tot, "succeeded": succ, "failed": fail}
+                read_progress._cache = cache
+                out["total"] = tot
+                out["succeeded"] = succ
+                out["failed"] = fail
                 out["log_file"] = sk.name
-                out["updated_at"] = sk.stat().st_mtime
-                for line in reversed(text.splitlines()[-40:]):
+                out["updated_at"] = st.st_mtime
+                for line in reversed(tail_lines):
                     m = re.search(r"SongJob:\s+(downloading|searching):\s+([^:]+)", line)
                     if m:
                         out["state"] = m.group(1)
@@ -432,15 +452,6 @@ class Handler(BaseHTTPRequestHandler):
                     out[label] = [{"name": p.name, "mb": round(p.stat().st_size / 1e6, 1)} for p in sorted(d.iterdir())
                                   if p.is_file() and not p.name.startswith(".")] if d.exists() else []
                 self._json(out)
-            elif u.path == "/api/hires-reset":
-                db = ms.open_db(CFG)
-                with db:
-                    k = db.execute(
-                        "UPDATE tracks SET hires_attempts=0, hires_done=0, next_attempt_at=0 "
-                        "WHERE in_playlist=1 AND status='COMPLETE_FLAC' AND COALESCE(bit_depth,0) < ?",
-                        (CFG.hires_upgrade.target_bit_depth,),
-                    ).rowcount
-                self._json({"reopened": k})
             elif u.path == "/api/settings":
                 self._json(get_ui_settings())
             else:
@@ -451,8 +462,10 @@ class Handler(BaseHTTPRequestHandler):
     # ---- POST (state-changing): needs the custom header so other websites can't trigger it from a browser
     def do_POST(self):  # noqa: N802
         if not self._authorized():
+            self.close_connection = True
             return
         if self.headers.get("X-Requested-With") != "musicsync":
+            self.close_connection = True
             self._json({"error": "missing X-Requested-With header"}, 403)
             return
         u = urlparse(self.path)
@@ -502,15 +515,19 @@ class Handler(BaseHTTPRequestHandler):
         force = (q.get("force") or ["0"])[0] == "1"
         size = int(self.headers.get("Content-Length") or 0)
         if not ID_RE.match(tid):
+            self.close_connection = True
             self._json({"error": "bad track id"}, 400)
             return
         if Path(name).suffix.lower() not in ms.AUDIO_EXTS:
+            self.close_connection = True
             self._json({"error": "that isn't an audio file type I can use (flac, m4a, mp3, opus, ogg, wav)"}, 400)
             return
         if not 0 < size <= MAX_UPLOAD:
+            self.close_connection = True
             self._json({"error": "file is empty or larger than 1.5 GB"}, 400)
             return
         if not ro_db().execute("SELECT 1 FROM tracks WHERE id=?", (tid,)).fetchone():
+            self.close_connection = True
             self._json({"error": "unknown track"}, 404)
             return
         inbox = CFG.paths.inbox
@@ -526,6 +543,7 @@ class Handler(BaseHTTPRequestHandler):
                 f.write(chunk)
                 left -= len(chunk)
         if left:
+            self.close_connection = True
             tmp.unlink(missing_ok=True)
             self._json({"error": "upload was cut off"}, 400)
             return

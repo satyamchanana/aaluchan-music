@@ -1,7 +1,16 @@
-name: Build and publish Docker image
+name: Test and publish Docker image
 
 on:
   push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "tests/**"
+      - "Dockerfile"
+      - "docker-entrypoint.sh"
+      - "config/**"
+      - ".github/workflows/docker.yml"
+  pull_request:
     branches: [main]
   workflow_dispatch:
 
@@ -10,7 +19,29 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install runtime deps for tests
+        run: pip install --no-cache-dir mutagen requests
+
+      - name: Syntax check
+        run: python -m py_compile app/musicsync.py app/webui.py app/lrclib.py app/supervisor.py tests/test_core.py
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
   docker:
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -34,6 +65,20 @@ jobs:
           tags: |
             type=raw,value=latest
             type=sha
+
+      - name: Build image (smoke test)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: musicsync:ci
+          cache-from: type=gha
+
+      - name: Smoke test container binary and CLI
+        run: |
+          docker run --rm --entrypoint sockseek musicsync:ci --version
+          docker run --rm --entrypoint python musicsync:ci /app/musicsync.py --help > /dev/null
 
       - name: Build and push image
         uses: docker/build-push-action@v6

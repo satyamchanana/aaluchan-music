@@ -72,7 +72,7 @@ DEFAULTS = {
         "concurrent_jobs": 2, "concurrent_searches": 1,
         "search_timeout_ms": 20000,               # 5s default hangs up before peers reply!
         "use_daemon": True, "daemon_port": 5030,  # persistent connection for the batch
-        "extra_args": ["--remove-ft", "--pref-min-bitdepth", "24", "--pref-max-samplerate", "192000"],
+        "extra_args": ["--remove-ft"],
     },
     "fallback": {
         "enabled": True, "format": "m4a", "audio": ["youtube-music", "youtube"],
@@ -83,7 +83,7 @@ DEFAULTS = {
         "enabled": True, "format": "m4a", "max_diff_s": 8.0, "per_track_timeout_s": 300,
     },
     "upgrade": {"enabled": True, "every_days": 14, "max_attempts": 6},
-    "hires_upgrade": {"enabled": True, "target_bit_depth": 24, "max_attempts": 3, "every_days": 7, "max_per_run": 40},
+    "hires_upgrade": {"enabled": False, "target_bit_depth": 24, "max_attempts": 3, "every_days": 7, "max_per_run": 40, "backup_days": 30},
     "verify": {"length_tol": 3, "suspect_delta": 1.5, "deep": True,
                "transcode_check": "warn", "transcode_drop_db": 35.0},   # transcode_check: off | warn | reject
     "art": {"enabled": True, "folder_cover": True, "musicbrainz_fallback": True, "timeout_s": 20, "max_tries": 5},
@@ -627,11 +627,33 @@ def mark_complete(db, cfg, tid: str, path: Path, v: Verdict, source: str, now: f
              v.sample_rate, v.bit_depth, v.bitrate_kbps, round(v.delta, 2), v.flags or None, hires_done, tid))
 
 
-def install(cfg, db, t, staged: Path, v: Verdict, source: str, now: float) -> Path:
+def _prune_replaced(cfg, now: float) -> None:
+    rep = cfg.paths.library / "_replaced"
+    if not rep.exists():
+        return
+    cutoff = now - float(getattr(cfg.hires_upgrade, "backup_days", 30)) * 86400
+    for p in rep.rglob("*"):
+        if p.is_file() and p.name != ".ndignore":
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
+
+
+def install(cfg, db, t, staged: Path, v: Verdict, source: str, now: float, backup_replaced: bool = False) -> Path:
     if v.codec == "flac":
         fill_missing_tags(staged, t)
     dest = final_path(cfg, db, t, staged.suffix.lower())
     old = t["file_path"]
+    if backup_replaced and old and Path(old).exists() and cfg.paths.library in Path(old).parents:
+        rep = cfg.paths.library / "_replaced"
+        rep.mkdir(parents=True, exist_ok=True)
+        (rep / ".ndignore").write_text("*\n")
+        bak = rep / f"{t['id']}__{Path(old).name}"
+        shutil.copy2(old, bak)
+        os.utime(bak, (now, now))
+        log.info("    backed up replaced file to %s", bak)
     atomic_move(staged, dest)
     if old and old != str(dest) and Path(old).exists() and cfg.paths.library in Path(old).parents:
         Path(old).unlink()
@@ -815,7 +837,7 @@ def soulseek_stage(cfg, db, batch: list, now: float, hires_mode: bool = False) -
                 new_q = (int(v.bit_depth or 0), int(v.sample_rate or 0))
                 if v.ok and "suspect_transcode" not in (v.flags or "") and new_q > old_q:
                     try:
-                        install(cfg, db, t, p, v, "soulseek", now)
+                        install(cfg, db, t, p, v, "soulseek", now, backup_replaced=True)
                         got += 1
                         log.info("  UPG  FLAC  %s  (%db/%dkHz -> %db/%dkHz)", label,
                                  old_q[0], old_q[1] // 1000, new_q[0], new_q[1] // 1000)
@@ -939,6 +961,56 @@ def fallback_stage(cfg, db, batch: list, now: float) -> bool:
 
 
 # --------------------------------------------------------------------------- stage: youtube recovery (yt-dlp)
+def _yt_title_score(expected_title: str, expected_artist: str, vtitle: str) -> tuple[bool, float]:
+    """Require meaningful overlap with the track title so duration alone can't pick an unrelated video."""
+    t_toks = set(norm(strip_feat(expected_title)).split())
+    v_toks = set(norm(vtitle).split())
+    if not t_toks:
+        return False, 0.0
+    overlap = len(t_toks & v_toks) / len(t_toks)
+    # Require >= 60% of title tokens (for 1-word titles, must contain it).
+    if overlap < 0.6:
+        return False, overlap
+    a_toks = set(norm(expected_artist).split())
+    if a_toks and (a_toks & v_toks):
+        overlap += 0.2
+    return True, overlap
+
+
+def pick_youtube_candidate(entries: list[dict], t, max_diff_s: float) -> tuple[dict | None, float, str]:
+    """Pick the best YouTube candidate: reject version conflicts, require title similarity,
+    prefer '- Topic' / official channels, then closest duration."""
+    ranked = []
+    for e in entries:
+        vid = e.get("id")
+        dur = e.get("duration")
+        if not vid or dur is None:
+            continue
+        vtitle = e.get("title") or ""
+        if version_conflicts(t["title"], t["album"], vtitle):
+            continue
+        ok_title, _score = _yt_title_score(t["title"], t["artist"], vtitle)
+        if not ok_title:
+            continue
+        diff = abs(float(dur) - float(t["duration_s"]))
+        if diff > max_diff_s:
+            continue
+        ch = (e.get("channel") or e.get("uploader") or "").lower()
+        # 0 = YouTube Music "- Topic" or official artist channel, 1 = Vevo / official, 2 = other
+        if ch.endswith("- topic") or "official" in ch:
+            ch_rank = 0
+        elif "vevo" in ch or norm(t["artist"]) in norm(ch):
+            ch_rank = 1
+        else:
+            ch_rank = 2
+        ranked.append((ch_rank, diff, vtitle, vid, e))
+    if not ranked:
+        return None, 0.0, "no matching non-variant YouTube results within duration tolerance"
+    ranked.sort(key=lambda x: (x[0], x[1]))
+    _, diff, vtitle, _vid, entry = ranked[0]
+    return entry, diff, ""
+
+
 def youtube_stage(cfg, db, batch: list, now: float) -> bool:
     ytdlp = shutil.which("yt-dlp")
     if not ytdlp:
@@ -964,39 +1036,33 @@ def youtube_stage(cfg, db, batch: list, now: float) -> bool:
                 reason = f"yt-dlp search failed (exit {res.returncode})"
             else:
                 entries = (json.loads(res.stdout) or {}).get("entries") or []
-                candidates = [
-                    (abs(float(e["duration"]) - float(t["duration_s"])), e.get("title", ""), e.get("id", ""))
-                    for e in entries if e.get("duration") is not None and e.get("id")
-                ]
-                if not candidates:
-                    reason = "no usable YouTube results with duration"
+                best, diff, pick_err = pick_youtube_candidate(entries, t, cfg.youtube.max_diff_s)
+                if not best:
+                    reason = pick_err
                 else:
-                    candidates.sort()
-                    diff, vtitle, vid = candidates[0]
-                    if diff > cfg.youtube.max_diff_s:
-                        reason = f"duration diff {diff:.1f}s > {cfg.youtube.max_diff_s:.1f}s ({vtitle})"
+                    vtitle = best.get("title", "")
+                    vid = best["id"]
+                    out_tmpl = str(d / f"{safe(t['artist'])} - {safe(t['title'])}.%(ext)s")
+                    dl_cmd = [
+                        ytdlp, "-f", "bestaudio[ext=m4a]/bestaudio/best",
+                        "--extract-audio", "--audio-format", cfg.youtube.format, "--audio-quality", "2",
+                        "--no-playlist", "--no-overwrites", "--retries", "3", "--fragment-retries", "3",
+                        "-o", out_tmpl, f"https://www.youtube.com/watch?v={vid}",
+                    ]
+                    code, timed_out = run_cmd(dl_cmd, logs / f"yt-{t['id']}.log", cfg.youtube.per_track_timeout_s, cwd=d)
+                    files = [p for p in d.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTS]
+                    if timed_out:
+                        reason = "yt-dlp download timed out"
+                    elif not files:
+                        reason = f"yt-dlp produced no file (exit {code})"
                     else:
-                        out_tmpl = str(d / f"{safe(t['artist'])} - {safe(t['title'])}.%(ext)s")
-                        dl_cmd = [
-                            ytdlp, "-f", "bestaudio[ext=m4a]/bestaudio/best",
-                            "--extract-audio", "--audio-format", cfg.youtube.format, "--audio-quality", "2",
-                            "--no-playlist", "--no-overwrites", "--retries", "3", "--fragment-retries", "3",
-                            "-o", out_tmpl, f"https://www.youtube.com/watch?v={vid}",
-                        ]
-                        code, timed_out = run_cmd(dl_cmd, logs / f"yt-{t['id']}.log", cfg.youtube.per_track_timeout_s, cwd=d)
-                        files = [p for p in d.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTS]
-                        if timed_out:
-                            reason = "yt-dlp download timed out"
-                        elif not files:
-                            reason = f"yt-dlp produced no file (exit {code})"
+                        v = verify_file(files[0], t, cfg, require_flac=False, peer_stem=vtitle)
+                        if v.ok:
+                            install(cfg, db, t, files[0], v, "youtube_recovery", now)
+                            log.info("  OK   %-5s %s  (yt diff %.1fs)", v.codec, label, diff)
+                            got += 1
                         else:
-                            v = verify_file(files[0], t, cfg, require_flac=False)
-                            if v.ok:
-                                install(cfg, db, t, files[0], v, "youtube_recovery", now)
-                                log.info("  OK   %-5s %s  (yt diff %.1fs)", v.codec, label, diff)
-                                got += 1
-                            else:
-                                reason = f"VERIFY_FAILED: {v.reason}"
+                            reason = f"VERIFY_FAILED: {v.reason}"
         except subprocess.TimeoutExpired:
             reason = "yt-dlp search timed out"
         except Exception as e:  # noqa: BLE001
@@ -1145,7 +1211,7 @@ def find_musicbrainz_cover(artist: str, album: str, timeout: float, mb_cache: di
         return None
     if key in mb_cache:
         return mb_cache[key]
-    ua = "musicsync-artwork/1.0 (personal music library)"
+    ua = "musicsync/1.0 (https://github.com/satyamchanana/aaluchan-music)"
     try:
         query = f'releasegroup:"{album}" AND artist:"{artist}"'
         url = "https://musicbrainz.org/ws/2/release-group/?" + urllib.parse.urlencode(
@@ -1327,7 +1393,7 @@ def lyrics_stage(cfg, db) -> None:
              FROM tracks t
         LEFT JOIN track_lyrics tl ON tl.track_id = t.id
             WHERE t.in_playlist=1 AND t.status LIKE 'COMPLETE%' AND t.file_path IS NOT NULL
-              AND (tl.track_id IS NULL OR (tl.status='RETRY' AND (tl.next_attempt_at IS NULL OR tl.next_attempt_at <= ?)))
+              AND (tl.track_id IS NULL OR (tl.status IN ('RETRY','NOT_FOUND','NO_SYNCED') AND (tl.next_attempt_at IS NULL OR tl.next_attempt_at <= ?)))
             ORDER BY t.position LIMIT ?""",
         (now_iso, cfg.lyrics.max_per_run),
     ).fetchall()
@@ -1489,6 +1555,7 @@ def cmd_run(cfg, args) -> int:
             log.warning("[lyrics] script exited with %s (non-fatal)", code)
 
     s = write_outputs(cfg, db)
+    _prune_replaced(cfg, now)
     log.info("=== done: %d/%d tracks in playlist file | %s | %d missing (see %s) ===",
              s["in_m3u"], s["playlist_tracks"], s["by_status"], s["missing"], cfg.paths.state_dir / "missing.tsv")
     return 1 if errors else 0

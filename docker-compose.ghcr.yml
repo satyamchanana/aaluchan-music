@@ -29,7 +29,7 @@ services:
       - ${DATA_DIR:-./data}:/data
       - ${MUSIC_DIR:?set MUSIC_DIR}:/music
     ports:
-      - "${WEB_BIND:-0.0.0.0}:8686:8686"
+      - "${WEB_BIND:-127.0.0.1}:8686:8686"
       - "49998:49998"
     logging:
       driver: json-file
