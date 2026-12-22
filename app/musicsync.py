@@ -493,6 +493,83 @@ def fetch_csv(cfg) -> list[dict]:
 
 
 # --------------------------------------------------------------------------- verification
+_TITLE_NOISE_RE = re.compile(
+    r"\s*[\(\[]\s*(?:feat|ft|with|from|remaster(?:ed)?|deluxe|bonus|single|album|radio|explicit|clean|"
+    r"taylor'?s\s+version|original\s+motion\s+picture|motion\s+picture|soundtrack|mono|stereo|"
+    r"24[\s-]*bit|16[\s-]*bit|flac|hi[\s-]*res|\d{4}\s+remaster)[^)\]]*[\)\]]",
+    re.I,
+)
+_TITLE_TAIL_RE = re.compile(
+    r"\s*[-–—]\s*(?:\d{4}\s+remaster(?:ed)?|remaster(?:ed)?(?:\s+\d{4})?|from\s+[\"“'].*|single\s+version|"
+    r"album\s+version|radio\s+edit|bonus\s+track|ultimate\s+mix|explicit|clean)\s*$",
+    re.I,
+)
+_TRACKNUM_PREFIX_RE = re.compile(r"^\s*(?:\d{1,2}\s*[-–—.]\s*\d{1,2}|\d{1,3})\s*[-–—._)]+\s*")
+_TRIVIAL_WORDS = {"the", "a", "an"}
+
+
+def _core_title(s: str, is_filename: bool = False) -> str:
+    s = s or ""
+    if is_filename:
+        s = _TRACKNUM_PREFIX_RE.sub("", s)
+    s = strip_feat(s)
+    prev = None
+    while prev != s:
+        prev = s
+        s = _TITLE_NOISE_RE.sub("", s)
+        s = _TITLE_TAIL_RE.sub("", s)
+    return s.strip()
+
+
+def _title_tokens(s: str) -> set[str]:
+    s = unicodedata.normalize("NFKD", s or "").lower()
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn")
+    toks = set(re.findall(r"[^\W_]+", s))
+    core = toks - _TRIVIAL_WORDS
+    return core or toks
+
+
+def title_mismatch(expected_title: str, tag_title: str, fallback_stem: str = "") -> str | None:
+    """Return a short reason if the candidate's title clearly doesn't match Spotify's title.
+    Checks the embedded title tag when present (catches misnamed files like 'The Search' containing
+    'When I Grow Up'); otherwise falls back to the peer/file stem. Unicode-safe."""
+    exp_core = _core_title(expected_title)
+    exp_toks = _title_tokens(exp_core)
+    if not exp_toks:
+        return None
+    using_tag = bool((tag_title or "").strip())
+    cand_raw = (tag_title or "").strip() if using_tag else (fallback_stem or "").strip()
+    if not cand_raw:
+        return None
+    cand_core = _core_title(cand_raw, is_filename=not using_tag)
+    # Ignore bare track-number stems (e.g. "01", "track 03") when there is no embedded title tag.
+    if not using_tag and re.fullmatch(r"(?:track\s*)?\d{1,3}", cand_core.lower()):
+        return None
+    cand_toks = _title_tokens(cand_core)
+    if not cand_toks:
+        return None
+    overlap = len(exp_toks & cand_toks) / len(exp_toks)
+    if overlap >= 0.5:
+        return None
+    exp_main = re.sub(r"\s*[\(\[].*$", "", exp_core).strip() or exp_core
+    main_toks = _title_tokens(exp_main)
+    if main_toks and len(main_toks & cand_toks) / len(main_toks) >= 0.6:
+        return None
+    exp_flat = " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKD", exp_core).lower()))
+    cand_flat = " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKD", cand_core).lower()))
+    if len(exp_flat) >= 4 and exp_flat in cand_flat:
+        return None
+    # Mixed-script titles (e.g. Japanese + English subtitle): passing either script counts as a match.
+    exp_non_ascii = {tok for tok in exp_toks if not tok.isascii()}
+    exp_ascii = {tok for tok in exp_toks if tok.isascii()}
+    if exp_non_ascii and exp_ascii:
+        if len(exp_non_ascii & cand_toks) / len(exp_non_ascii) >= 0.5:
+            return None
+        if len(exp_ascii & cand_toks) / len(exp_ascii) >= 0.5:
+            return None
+    return f"title mismatch (got '{cand_raw[:60]}')"
+
+
 def version_conflicts(spotify_title: str, spotify_album: str, *candidate_texts: str) -> list[str]:
     ref = f" {norm(spotify_title)} {norm(spotify_album)} "
     cand = f" {norm(' '.join(t for t in candidate_texts if t))} "
@@ -586,6 +663,9 @@ def verify_file(path: Path, t, cfg, require_flac: bool, peer_stem: str = "", for
         if abs(delta) > cfg.verify.length_tol:
             return Verdict(False, f"duration {dur:.1f}s vs Spotify {t['duration_s']:.1f}s", **facts)
         tag_title = ((audio.tags or {}).get("title") or [""])[0] if audio.tags else ""
+        bad_title = title_mismatch(t["title"], tag_title, peer_stem or path.stem)
+        if bad_title:
+            return Verdict(False, bad_title, **facts)
         bad = version_conflicts(t["title"], t["album"], tag_title, peer_stem or path.stem)
         if bad:
             return Verdict(False, f"different version ({', '.join(bad)})", **facts)

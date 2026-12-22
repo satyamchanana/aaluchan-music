@@ -299,5 +299,22 @@ class TestFirstFailFallback(unittest.TestCase):
             db.close()
 
 
+class TestTitleMismatch(unittest.TestCase):
+    def test_catches_nf_wrong_song(self):
+        self.assertIsNotNone(ms.title_mismatch("The Search", "When I Grow Up", "NF - The Search"))
+        self.assertIsNotNone(ms.title_mismatch("The Search", "The Box", "NF - The Search"))
+        self.assertIsNotNone(ms.title_mismatch("The Search", "", "NF - When I Grow Up"))
+
+    def test_accepts_valid_variations_and_unicode(self):
+        self.assertIsNone(ms.title_mismatch("The Search", "The Search", "01 - NF - The Search"))
+        self.assertIsNone(ms.title_mismatch("The Search", "", "01 - NF - The Search"))
+        self.assertIsNone(ms.title_mismatch('"Heroes" - 2017 Remaster', "Heroes", "Heroes"))
+        self.assertIsNone(ms.title_mismatch('Yeh Raaten Yeh Mausam (From "Dilli Ka Thug")', "Yeh Raaten Yeh Mausam", ""))
+        self.assertIsNone(ms.title_mismatch("...Baby One More Time", "Baby One More Time", ""))
+        self.assertIsNone(ms.title_mismatch("悲しみがとまらない　I CAN'T STOP THE LONELINESS", "I Can't Stop the Loneliness", ""))
+        self.assertIsNone(ms.title_mismatch("Мой мармеладный (Я не права)", "Мой мармеладный", ""))
+        self.assertIsNone(ms.title_mismatch("Sweet", "", "01"))
+
+
 if __name__ == "__main__":
     unittest.main()
