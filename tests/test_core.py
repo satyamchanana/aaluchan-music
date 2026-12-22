@@ -235,5 +235,69 @@ class TestWebuiSecurity(unittest.TestCase):
                 webui.CFG, webui.CONFIG_PATH = old_cfg, old_path
 
 
+class TestFirstFailFallback(unittest.TestCase):
+    def _make_env(self, td: Path, after_slsk: int = 1):
+        cfg_path = td / "config.toml"
+        cfg_path.write_text(
+            f'[paths]\nlibrary = "{(td / "m").as_posix()}"\nstate_dir = "{td.as_posix()}"\n'
+            f'[fallback]\nafter_slsk_attempts = {after_slsk}\n'
+        )
+        cfg = ms.load_config(str(cfg_path))
+        db = ms.open_db(cfg)
+        return cfg, db
+
+    def test_fallback_after_first_slsk_miss_keeps_3_slsk_checks(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUSICSYNC__PATHS__STATE_DIR", None)
+            cfg, db = self._make_env(Path(tmp), after_slsk=1)
+            now = 1_700_000_000.0
+            with db:
+                db.execute(
+                    """INSERT INTO tracks(id,position,in_playlist,title,artist,artists,album,duration_s,status,slsk_attempts,next_attempt_at,added_at)
+                       VALUES('TFF1',1,1,'Song','Artist','Artist','Album',200,'PENDING',1,?,?)""",
+                    (now + 20 * 3600, now),
+                )
+            # Immediately after 1st Soulseek miss: Soulseek waits 20h, but fallback runs right away.
+            slsk, fb, yt, _hr = ms.select_due(cfg, db, now)
+            self.assertEqual([r["id"] for r in slsk], [])
+            self.assertEqual([r["id"] for r in fb], ["TFF1"])
+            self.assertEqual([r["id"] for r in yt], [])
+
+            # Installing a lossy fallback copy keeps the 20h Soulseek retry cadence (not 14 days).
+            v_lossy = ms.Verdict(ok=True, codec="aac", lossless=False, bitrate_kbps=160, delta=0.1)
+            ms.mark_complete(db, cfg, "TFF1", Path(tmp) / "m" / "s.m4a", v_lossy, "spotdl", now)
+            row = db.execute("SELECT status, next_attempt_at FROM tracks WHERE id='TFF1'").fetchone()
+            self.assertEqual(row["status"], "COMPLETE_LOSSY")
+            self.assertAlmostEqual(row["next_attempt_at"], now + 20 * 3600, delta=1.0)
+
+            # After 20h, Soulseek picks it up again for attempt 2 even though it already has a lossy copy.
+            slsk2, fb2, _yt2, _hr2 = ms.select_due(cfg, db, now + 20 * 3600 + 1)
+            self.assertEqual([r["id"] for r in slsk2], ["TFF1"])
+            self.assertEqual(fb2, [])
+
+            # After all 3 initial Soulseek attempts are exhausted, lossy tracks switch to the 14-day upgrade cadence.
+            with db:
+                db.execute("UPDATE tracks SET slsk_attempts=3 WHERE id='TFF1'")
+            ms.mark_complete(db, cfg, "TFF1", Path(tmp) / "m" / "s.m4a", v_lossy, "spotdl", now)
+            row3 = db.execute("SELECT next_attempt_at FROM tracks WHERE id='TFF1'").fetchone()
+            self.assertAlmostEqual(row3["next_attempt_at"], now + 14 * 86400, delta=1.0)
+            db.close()
+
+    def test_legacy_after_three_misses_waits(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUSICSYNC__PATHS__STATE_DIR", None)
+            cfg, db = self._make_env(Path(tmp), after_slsk=3)
+            now = 1_700_000_000.0
+            with db:
+                db.execute(
+                    """INSERT INTO tracks(id,position,in_playlist,title,artist,artists,album,duration_s,status,slsk_attempts,next_attempt_at,added_at)
+                       VALUES('TFF3',1,1,'Song','Artist','Artist','Album',200,'PENDING',1,?,?)""",
+                    (now + 20 * 3600, now),
+                )
+            _slsk, fb, _yt, _hr = ms.select_due(cfg, db, now)
+            self.assertEqual(fb, [])
+            db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

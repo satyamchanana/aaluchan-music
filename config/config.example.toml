@@ -27,9 +27,10 @@ daemon_port         = 5030
 extra_args          = ["--remove-ft"]
 
 [fallback]
-enabled      = true
-format       = "m4a"
-max_attempts = 5
+enabled             = true
+format              = "m4a"
+after_slsk_attempts = 1      # source from spotdl/YouTube after 1st Soulseek miss (Soulseek still checks 3 times total)
+max_attempts        = 5
 
 [youtube]
 enabled    = true            # duration-verified yt-dlp recovery after spotdl attempts are exhausted

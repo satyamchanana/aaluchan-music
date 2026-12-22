@@ -77,6 +77,7 @@ DEFAULTS = {
     },
     "fallback": {
         "enabled": True, "format": "m4a", "audio": ["youtube-music", "youtube"],
+        "after_slsk_attempts": 1,   # grab a fallback copy right after the 1st Soulseek miss; Soulseek still retries to max_attempts
         "max_attempts": 5, "min_gap_hours": 20, "per_track_timeout_s": 300,
         "client_id": "", "client_secret": "", "extra_args": [],
     },
@@ -632,14 +633,23 @@ def final_path(cfg, db, t, ext: str) -> Path:
 
 def mark_complete(db, cfg, tid: str, path: Path, v: Verdict, source: str, now: float) -> None:
     hires_done = 1 if (v.lossless and v.bit_depth >= cfg.hires_upgrade.target_bit_depth) else 0
+    if v.lossless:
+        nxt = 0
+    else:
+        row = db.execute("SELECT slsk_attempts FROM tracks WHERE id=?", (tid,)).fetchone()
+        slsk_n = int(row["slsk_attempts"] or 0) if row else 0
+        # Keep the short Soulseek retry cadence until all initial FLAC attempts are used up.
+        if slsk_n < cfg.soulseek.max_attempts:
+            nxt = now + cfg.soulseek.min_gap_hours * 3600
+        else:
+            nxt = now + cfg.upgrade.every_days * 86400
     with db:
         db.execute(
             """UPDATE tracks SET status=?, file_path=?, codec=?, source=?, verified_at=?, last_reason=NULL, next_attempt_at=?,
                  sample_rate=?, bit_depth=?, bitrate_kbps=?, duration_delta=?, flags=?, art_state=NULL, art_tries=0,
                  rg_done=0, lufs=NULL, hires_done=? WHERE id=?""",
             ("COMPLETE_FLAC" if v.lossless else "COMPLETE_LOSSY", str(path), v.codec, source, now,
-             0 if v.lossless else now + cfg.upgrade.every_days * 86400,
-             v.sample_rate, v.bit_depth, v.bitrate_kbps, round(v.delta, 2), v.flags or None, hires_done, tid))
+             nxt, v.sample_rate, v.bit_depth, v.bitrate_kbps, round(v.delta, 2), v.flags or None, hires_done, tid))
 
 
 def _prune_replaced(cfg, now: float) -> None:
@@ -872,7 +882,8 @@ def soulseek_stage(cfg, db, batch: list, now: float, hires_mode: bool = False) -
 
     got = 0
     for idx, t in enumerate(batch, 1):
-        upgrading = t["status"] == "COMPLETE_LOSSY"
+        # A COMPLETE_LOSSY track with slsk_attempts < max_attempts is still in its initial Soulseek retries.
+        upgrading = t["status"] == "COMPLETE_LOSSY" and int(t["slsk_attempts"] or 0) >= cfg.soulseek.max_attempts
         label = f"{t['artist']} - {t['title']}"
         reason = None
         if hires_mode:
@@ -916,7 +927,7 @@ def soulseek_stage(cfg, db, batch: list, now: float, hires_mode: bool = False) -
                 try:
                     install(cfg, db, t, p, v, "soulseek", now)
                     got += 1
-                    log.info("  OK   FLAC  %s", label)
+                    log.info("  OK   FLAC  %s%s", label, "  (replaced lossy copy)" if t["status"] == "COMPLETE_LOSSY" else "")
                     reason = ""
                 except OSError as e:
                     reason = f"infra: could not write file ({e})"
@@ -945,9 +956,14 @@ def soulseek_stage(cfg, db, batch: list, now: float, hires_mode: bool = False) -
                               next_attempt_at=? WHERE id=?""",
                            (now, f"upgrade: {reason}", now + cfg.upgrade.every_days * 86400, t["id"]))
             else:
-                db.execute("""UPDATE tracks SET slsk_attempts=slsk_attempts+1, last_attempt_at=?, last_reason=?,
+                new_n = int(t["slsk_attempts"] or 0) + 1
+                if t["status"] == "COMPLETE_LOSSY" and new_n >= cfg.soulseek.max_attempts:
+                    nxt = now + cfg.upgrade.every_days * 86400
+                else:
+                    nxt = now + cfg.soulseek.min_gap_hours * 3600
+                db.execute("""UPDATE tracks SET slsk_attempts=?, last_attempt_at=?, last_reason=?,
                               next_attempt_at=? WHERE id=?""",
-                           (now, reason, now + cfg.soulseek.min_gap_hours * 3600, t["id"]))
+                           (new_n, now, reason, nxt, t["id"]))
     log.info("[%s] got %d/%d FLAC this run", tag, got, len(batch))
     shutil.rmtree(run_dir, ignore_errors=True)
     for old in sorted(logs.glob("sockseek-*.log"))[:-14]:
@@ -963,7 +979,7 @@ def fallback_stage(cfg, db, batch: list, now: float) -> bool:
         return False
     logs = cfg.paths.state_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
-    log.info("[spotdl] fallback for %d tracks whose Soulseek attempts are used up", len(batch))
+    log.info("[spotdl] fallback for %d track(s) without a Soulseek FLAC yet", len(batch))
     for t in batch:
         label = f"{t['artist']} - {t['title']}"
         d = cfg.paths.staging / f"fb-{t['id']}"
@@ -997,8 +1013,9 @@ def fallback_stage(cfg, db, batch: list, now: float) -> bool:
                 log.info("  FAIL       %s  (%s)", label, reason)
                 n = t["fallback_attempts"] + 1
                 exhausted = n >= cfg.fallback.max_attempts
-                # If YouTube recovery is enabled, leave status PENDING until youtube_stage tries once.
-                next_status = "PENDING" if (not exhausted or (cfg.youtube.enabled and not t["yt_attempted"])) else "GAVE_UP"
+                # Leave status PENDING if YouTube recovery or initial Soulseek retries still remain.
+                slsk_left = int(t["slsk_attempts"] or 0) < cfg.soulseek.max_attempts
+                next_status = "PENDING" if (not exhausted or slsk_left or (cfg.youtube.enabled and not t["yt_attempted"])) else "GAVE_UP"
                 db.execute("""UPDATE tracks SET fallback_attempts=?, last_attempt_at=?, last_reason=?, next_attempt_at=?, status=? WHERE id=?""",
                            (n, now, f"fallback: {reason}", now + cfg.fallback.min_gap_hours * 3600, next_status, t["id"]))
             else:
@@ -1119,8 +1136,10 @@ def youtube_stage(cfg, db, batch: list, now: float) -> bool:
         with db:
             if reason:
                 log.info("  FAIL       %s  (youtube: %s)", label, reason)
-                db.execute("UPDATE tracks SET yt_attempted=1, last_attempt_at=?, last_reason=?, status='GAVE_UP' WHERE id=?",
-                           (now, f"youtube: {reason}", t["id"]))
+                slsk_left = int(t["slsk_attempts"] or 0) < cfg.soulseek.max_attempts
+                next_status = "PENDING" if slsk_left else "GAVE_UP"
+                db.execute("UPDATE tracks SET yt_attempted=1, last_attempt_at=?, last_reason=?, status=? WHERE id=?",
+                           (now, f"youtube: {reason}", next_status, t["id"]))
             else:
                 db.execute("UPDATE tracks SET yt_attempted=1, last_attempt_at=? WHERE id=?", (now, t["id"]))
     log.info("[youtube] recovered %d/%d track(s)", got, len(batch))
@@ -1524,6 +1543,40 @@ def cmd_run(cfg, args) -> int:
         db.close()
 
 
+def select_due(cfg, db, now: float, ignore_gap: bool = False) -> tuple[list, list, list, list]:
+    """Return (soulseek_due, fallback_due, yt_due, hires_due).
+    Tracks that miss Soulseek get a fallback copy right after `fallback.after_slsk_attempts` (default 1),
+    while still completing all `soulseek.max_attempts` (default 3) FLAC checks on the normal retry cadence."""
+    gap_ok = "1=1" if ignore_gap else "next_attempt_at <= :now"
+    fb_after = min(max(1, int(getattr(cfg.fallback, "after_slsk_attempts", 1))), int(cfg.soulseek.max_attempts))
+    soulseek_due = db.execute(
+        f"""SELECT * FROM tracks WHERE in_playlist=1 AND {gap_ok} AND (
+              (status='PENDING' AND slsk_attempts < :max)
+              OR (status='COMPLETE_LOSSY' AND slsk_attempts < :max)
+              OR (status='COMPLETE_LOSSY' AND :upg AND slsk_attempts >= :max AND upgrade_attempts < :umax))
+            ORDER BY (status='COMPLETE_LOSSY'), (slsk_attempts >= :max), slsk_attempts, position LIMIT :lim""",
+        {"now": now, "max": cfg.soulseek.max_attempts, "upg": int(cfg.upgrade.enabled),
+         "umax": cfg.upgrade.max_attempts, "lim": cfg.soulseek.max_tracks_per_run}).fetchall()
+    # First fallback attempt runs immediately after the Soulseek miss (don't wait another 20h);
+    # subsequent fallback retries still respect the normal spacing.
+    fb_gap = "1=1" if ignore_gap else "(fallback_attempts=0 OR next_attempt_at <= :now)"
+    fallback_due = db.execute(
+        f"""SELECT * FROM tracks WHERE in_playlist=1 AND {fb_gap} AND status='PENDING'
+              AND slsk_attempts >= :fb_after AND fallback_attempts < :fmax ORDER BY position""",
+        {"now": now, "fb_after": fb_after, "fmax": cfg.fallback.max_attempts}).fetchall() if cfg.fallback.enabled else []
+    yt_due = db.execute(
+        """SELECT * FROM tracks WHERE in_playlist=1 AND status='PENDING' AND yt_attempted=0
+              AND slsk_attempts >= :fb_after AND fallback_attempts >= :fmax ORDER BY position""",
+        {"fb_after": fb_after, "fmax": cfg.fallback.max_attempts}).fetchall() if cfg.youtube.enabled else []
+    hires_due = db.execute(
+        f"""SELECT * FROM tracks WHERE in_playlist=1 AND status='COMPLETE_FLAC'
+              AND COALESCE(bit_depth, 0) < :tb AND hires_done=0 AND hires_attempts < :hmax
+              AND {gap_ok} ORDER BY hires_attempts, position LIMIT :hlim""",
+        {"now": now, "tb": cfg.hires_upgrade.target_bit_depth, "hmax": cfg.hires_upgrade.max_attempts,
+         "hlim": cfg.hires_upgrade.max_per_run}).fetchall() if cfg.hires_upgrade.enabled else []
+    return soulseek_due, fallback_due, yt_due, hires_due
+
+
 def _execute_run(cfg, db, args, now: float, run_t0: float) -> int:
     errors = 0
     if cfg.paths.staging.exists():                      # leftovers from a crashed run
@@ -1544,28 +1597,7 @@ def _execute_run(cfg, db, args, now: float, run_t0: float) -> int:
     if not args.dry_run:
         inbox_stage(cfg, db, now)
 
-    gap_ok = "1=1" if args.ignore_gap else "next_attempt_at <= :now"
-    soulseek_due = db.execute(
-        f"""SELECT * FROM tracks WHERE in_playlist=1 AND {gap_ok} AND (
-              (status='PENDING' AND slsk_attempts < :max)
-              OR (status='COMPLETE_LOSSY' AND :upg AND upgrade_attempts < :umax))
-            ORDER BY (status='COMPLETE_LOSSY'), slsk_attempts, position LIMIT :lim""",
-        {"now": now, "max": cfg.soulseek.max_attempts, "upg": int(cfg.upgrade.enabled),
-         "umax": cfg.upgrade.max_attempts, "lim": cfg.soulseek.max_tracks_per_run}).fetchall()
-    fallback_due = db.execute(
-        f"""SELECT * FROM tracks WHERE in_playlist=1 AND {gap_ok} AND status='PENDING'
-              AND slsk_attempts >= :max AND fallback_attempts < :fmax ORDER BY position""",
-        {"now": now, "max": cfg.soulseek.max_attempts, "fmax": cfg.fallback.max_attempts}).fetchall() if cfg.fallback.enabled else []
-    yt_due = db.execute(
-        """SELECT * FROM tracks WHERE in_playlist=1 AND status='PENDING' AND yt_attempted=0
-              AND slsk_attempts >= :max AND fallback_attempts >= :fmax ORDER BY position""",
-        {"max": cfg.soulseek.max_attempts, "fmax": cfg.fallback.max_attempts}).fetchall() if cfg.youtube.enabled else []
-    hires_due = db.execute(
-        f"""SELECT * FROM tracks WHERE in_playlist=1 AND status='COMPLETE_FLAC'
-              AND COALESCE(bit_depth, 0) < :tb AND hires_done=0 AND hires_attempts < :hmax
-              AND {gap_ok} ORDER BY hires_attempts, position LIMIT :hlim""",
-        {"now": now, "tb": cfg.hires_upgrade.target_bit_depth, "hmax": cfg.hires_upgrade.max_attempts,
-         "hlim": cfg.hires_upgrade.max_per_run}).fetchall() if cfg.hires_upgrade.enabled else []
+    soulseek_due, fallback_due, yt_due, hires_due = select_due(cfg, db, now, args.ignore_gap)
     log.info("due now: %d for Soulseek, %d for hi-res upgrade, %d for spotdl fallback, %d for YouTube recovery",
              len(soulseek_due), len(hires_due), len(fallback_due), len(yt_due))
 
@@ -1587,14 +1619,15 @@ def _execute_run(cfg, db, args, now: float, run_t0: float) -> int:
             errors += 1
         elif not soulseek_stage(cfg, db, soulseek_due, now):
             errors += 1
-        # tracks that just used their last Soulseek attempt can go to fallback in the same run only
-        # if they were already past the gap; otherwise they wait for tomorrow (by design).
+        # Re-select so tracks that just missed their 1st Soulseek attempt get a fallback copy in the same run.
+        _s, fallback_due, yt_due, _h = select_due(cfg, db, now, args.ignore_gap)
     if hires_due and not args.skip_soulseek:
         if not soulseek_stage(cfg, db, hires_due, now, hires_mode=True):
             errors += 1
     if fallback_due and not args.skip_fallback:
         if not fallback_stage(cfg, db, fallback_due, now):
             errors += 1
+        _s, _f, yt_due, _h = select_due(cfg, db, now, args.ignore_gap)
     if yt_due and not args.skip_fallback:
         youtube_stage(cfg, db, yt_due, now)
 
