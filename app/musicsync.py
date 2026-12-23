@@ -65,6 +65,12 @@ DEFAULTS = {
         "sockseek": "sockseek", "spotdl": "spotdl", "lyrics_script": "",
     },
     "source": {"type": "spotify", "playlist_id": "", "client_id": "", "client_secret": "", "csv_path": ""},
+    "discovery": {
+        "enabled": False, "username": "",
+        "playlists": ["weekly-exploration"],    # ListenBrainz created-for tags: weekly-exploration, daily-jams, weekly-jams
+        "max_tracks": 30,
+        "library": "", "playlist_file": "",     # defaults to <library>/../Discover and Discover/Discover.m3u8
+    },
     "soulseek": {
         "username": "", "password": "",           # leave empty to use your existing sockseek.conf
         "max_attempts": 3, "min_gap_hours": 20, "max_tracks_per_run": 1000,
@@ -145,6 +151,7 @@ NEW_COLUMNS = {
     "yt_attempted": "INTEGER NOT NULL DEFAULT 0",
     "hires_attempts": "INTEGER NOT NULL DEFAULT 0",
     "hires_done": "INTEGER NOT NULL DEFAULT 0",
+    "origin": "TEXT NOT NULL DEFAULT 'main'",
 }
 
 
@@ -239,6 +246,9 @@ def load_config(path: str) -> SimpleNamespace:
     c.paths.staging = Path(c.paths.staging) if c.paths.staging else c.paths.library.parent / ".musicsync-staging"
     c.paths.inbox = Path(c.paths.inbox) if c.paths.inbox else c.paths.library.parent / "_inbox"
     c.paths.playlist_file = Path(c.paths.playlist_file) if c.paths.playlist_file else c.paths.library / "Playlist.m3u8"
+    c.discovery.library = Path(c.discovery.library) if c.discovery.library else c.paths.library.parent / "Discover"
+    c.discovery.playlist_file = (Path(c.discovery.playlist_file) if c.discovery.playlist_file
+                                 else c.discovery.library / "Discover.m3u8")
     return c
 
 
@@ -345,7 +355,7 @@ def open_db(cfg) -> sqlite3.Connection:
 
 def sync_tracks(db, tracks: list[dict], now: float) -> None:
     with db:
-        db.execute("UPDATE tracks SET in_playlist=0")
+        db.execute("UPDATE tracks SET in_playlist=0 WHERE origin='main'")
         seen = set()
         pos = 0
         for t in tracks:
@@ -354,13 +364,42 @@ def sync_tracks(db, tracks: list[dict], now: float) -> None:
             seen.add(t["id"])
             pos += 1
             db.execute(
-                """INSERT INTO tracks(id,position,in_playlist,title,artist,artists,album,duration_s,added_at,art_url)
-                   VALUES(?,?,1,?,?,?,?,?,?,?)
+                """INSERT INTO tracks(id,position,in_playlist,origin,title,artist,artists,album,duration_s,added_at,art_url)
+                   VALUES(?,?,1,'main',?,?,?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET position=excluded.position, in_playlist=1, origin='main',
+                     title=excluded.title, artist=excluded.artist, artists=excluded.artists, album=excluded.album,
+                     duration_s=excluded.duration_s, art_url=COALESCE(excluded.art_url, tracks.art_url)""",
+                (t["id"], pos, t["title"], t["artist"], t["artists"], t["album"], t["duration_s"], now, t.get("art_url")),
+            )
+
+
+def sync_discovery_tracks(db, tracks: list[dict], now: float) -> int:
+    """Sync ListenBrainz discovery tracks under origin='discovery', skipping songs already in origin='main'."""
+    main_keys = {
+        (norm(r["artist"]), norm(r["title"]))
+        for r in db.execute("SELECT artist, title FROM tracks WHERE origin='main'").fetchall()
+    }
+    added = 0
+    with db:
+        db.execute("UPDATE tracks SET in_playlist=0 WHERE origin='discovery'")
+        seen = set()
+        pos = 0
+        for t in tracks:
+            tid = t["id"]
+            if tid in seen or (norm(t["artist"]), norm(t["title"])) in main_keys:
+                continue
+            seen.add(tid)
+            pos += 1
+            db.execute(
+                """INSERT INTO tracks(id,position,in_playlist,origin,title,artist,artists,album,duration_s,added_at,art_url)
+                   VALUES(?,?,1,'discovery',?,?,?,?,?,?,?)
                    ON CONFLICT(id) DO UPDATE SET position=excluded.position, in_playlist=1, title=excluded.title,
                      artist=excluded.artist, artists=excluded.artists, album=excluded.album, duration_s=excluded.duration_s,
                      art_url=COALESCE(excluded.art_url, tracks.art_url)""",
-                (t["id"], pos, t["title"], t["artist"], t["artists"], t["album"], t["duration_s"], now, t.get("art_url")),
+                (tid, pos, t["title"], t["artist"], t["artists"], t["album"], t["duration_s"], now, t.get("art_url")),
             )
+            added += 1
+    return added
 
 
 # --------------------------------------------------------------------------- playlist sources
@@ -489,6 +528,94 @@ def fetch_csv(cfg) -> list[dict]:
                         "id": tid, "title": row[c_name].strip(), "artist": artists[0] if artists else "Unknown",
                         "artists": ", ".join(artists) or "Unknown", "album": (row.get(c_alb) or "Unknown").strip() if c_alb else "Unknown",
                         "duration_s": float(row[c_dur]) / 1000.0})
+    return out
+
+
+def _lb_playlist_matches(pl_obj: dict, wanted: set[str]) -> bool:
+    """Match a ListenBrainz JSPF playlist object against wanted tags (e.g. 'weekly-exploration', 'daily-jams')."""
+    if not wanted:
+        return True
+    ext = ((pl_obj.get("extension") or {}).get("https://listenbrainz.org/doc/jspf#playlist") or {})
+    inner = ext.get("extension") or {}
+    tags = {str(t).lower().strip() for t in (inner.get("tag") or [])}
+    patch = str(((ext.get("additional_metadata") or {}).get("algorithm_metadata") or {}).get("source_patch") or "").lower().strip()
+    title = str(pl_obj.get("title") or "").lower()
+    for w in wanted:
+        w_low = w.lower().strip()
+        w_space = w_low.replace("-", " ")
+        if w_low in tags or (patch and w_low in patch) or (w_space and w_space in title):
+            return True
+    return False
+
+
+def _lb_parse_tracks(pl_obj: dict, max_tracks: int) -> list[dict]:
+    import hashlib
+    out = []
+    for tr in (pl_obj.get("track") or []):
+        title = str(tr.get("title") or "").strip()
+        artist = str(tr.get("creator") or "").strip()
+        dur_ms = tr.get("duration")
+        if not title or not artist or not dur_ms:
+            continue
+        try:
+            dur_s = float(dur_ms) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        if dur_s <= 0:
+            continue
+        mbid = ""
+        for ident in (tr.get("identifier") or []):
+            m = re.search(r"/recording/([0-9a-fA-F-]{36})", str(ident))
+            if m:
+                mbid = m.group(1).lower()
+                break
+        if not mbid:
+            mbid = hashlib.sha1(f"{norm(artist)}|{norm(title)}".encode("utf-8")).hexdigest()[:12]
+        album = str(tr.get("album") or "ListenBrainz Discover").strip() or "ListenBrainz Discover"
+        out.append({
+            "id": f"lb_{mbid}",
+            "title": title,
+            "artist": artist,
+            "artists": artist,
+            "album": album,
+            "duration_s": dur_s,
+            "art_url": None,
+        })
+        if len(out) >= max_tracks:
+            break
+    return out
+
+
+def fetch_listenbrainz_discovery(cfg) -> list[dict]:
+    """Fetch created-for recommendation playlists (e.g. Weekly Exploration) from ListenBrainz public JSPF API."""
+    user = str(getattr(cfg.discovery, "username", "") or "").strip()
+    if not user:
+        return []
+    wanted = {str(x).lower().strip() for x in (getattr(cfg.discovery, "playlists", None) or ["weekly-exploration"])}
+    max_tracks = max(1, int(getattr(cfg.discovery, "max_tracks", 30) or 30))
+    headers = {"User-Agent": "musicsync/2 (+https://github.com/satyamchanana/aaluchan-music)"}
+    listing_url = f"https://api.listenbrainz.org/1/user/{urllib.parse.quote(user)}/playlists/createdfor?count=10"
+    data = _http_json(listing_url, headers=headers, timeout=30)
+    out: list[dict] = []
+    seen_ids: set[str] = set()
+    for item in (data.get("playlists") or []):
+        pl = item.get("playlist") or {}
+        if not _lb_playlist_matches(pl, wanted):
+            continue
+        mbid = item.get("playlist_mbid") or ""
+        if not mbid:
+            m = re.search(r"/playlist/([0-9a-fA-F-]{36})", str(pl.get("identifier") or ""))
+            mbid = m.group(1) if m else ""
+        if not mbid:
+            continue
+        full = _http_json(f"https://api.listenbrainz.org/1/playlist/{urllib.parse.quote(mbid)}", headers=headers, timeout=30)
+        full_pl = full.get("playlist") or {}
+        for tr in _lb_parse_tracks(full_pl, max_tracks - len(out)):
+            if tr["id"] not in seen_ids:
+                seen_ids.add(tr["id"])
+                out.append(tr)
+        if len(out) >= max_tracks:
+            break
     return out
 
 
@@ -702,8 +829,26 @@ def fill_missing_tags(path: Path, t) -> None:
 
 
 # --------------------------------------------------------------------------- library placement
+def _track_library(cfg, t) -> Path:
+    try:
+        origin = t["origin"]
+    except (KeyError, IndexError):
+        origin = "main"
+    if origin == "discovery" and getattr(cfg, "discovery", None) and cfg.discovery.library:
+        return Path(cfg.discovery.library)
+    return cfg.paths.library
+
+
+def _in_managed_library(cfg, path: Path) -> bool:
+    roots = [cfg.paths.library]
+    if getattr(cfg, "discovery", None) and cfg.discovery.library:
+        roots.append(Path(cfg.discovery.library))
+    return any(r in path.parents for r in roots)
+
+
 def final_path(cfg, db, t, ext: str) -> Path:
-    base = cfg.paths.library / safe(t["artist"]) / safe(t["album"]) / f"{safe(t['artist'])} - {safe(t['title'])}{ext}"
+    lib = _track_library(cfg, t)
+    base = lib / safe(t["artist"]) / safe(t["album"]) / f"{safe(t['artist'])} - {safe(t['title'])}{ext}"
     if base.exists():
         owner = db.execute("SELECT id FROM tracks WHERE file_path=?", (str(base),)).fetchone()
         if not owner or owner["id"] != t["id"]:
@@ -751,8 +896,8 @@ def install(cfg, db, t, staged: Path, v: Verdict, source: str, now: float, backu
         fill_missing_tags(staged, t)
     dest = final_path(cfg, db, t, staged.suffix.lower())
     old = t["file_path"]
-    if backup_replaced and old and Path(old).exists() and cfg.paths.library in Path(old).parents:
-        rep = cfg.paths.library / "_replaced"
+    if backup_replaced and old and Path(old).exists() and _in_managed_library(cfg, Path(old)):
+        rep = _track_library(cfg, t) / "_replaced"
         rep.mkdir(parents=True, exist_ok=True)
         (rep / ".ndignore").write_text("*\n")
         bak = rep / f"{t['id']}__{Path(old).name}"
@@ -760,7 +905,7 @@ def install(cfg, db, t, staged: Path, v: Verdict, source: str, now: float, backu
         os.utime(bak, (now, now))
         log.info("    backed up replaced file to %s", bak)
     atomic_move(staged, dest)
-    if old and old != str(dest) and Path(old).exists() and cfg.paths.library in Path(old).parents:
+    if old and old != str(dest) and Path(old).exists() and _in_managed_library(cfg, Path(old)):
         Path(old).unlink()
         log.info("    replaced old file %s", old)
     mark_complete(db, cfg, t["id"], dest, v, source, now)
@@ -1065,7 +1210,8 @@ def fallback_stage(cfg, db, batch: list, now: float) -> bool:
         d = cfg.paths.staging / f"fb-{t['id']}"
         shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True)
-        cmd = [spotdl, "download", f"https://open.spotify.com/track/{t['id']}",
+        target = f"{t['artist']} - {t['title']}" if str(t["id"]).startswith("lb_") else f"https://open.spotify.com/track/{t['id']}"
+        cmd = [spotdl, "download", target,
                "--output", "{artist} - {title}.{output-ext}",
                "--format", cfg.fallback.format, "--audio", *cfg.fallback.audio]
         if cfg.fallback.client_id:
@@ -1571,17 +1717,25 @@ def lyrics_stage(cfg, db) -> None:
 
 
 # --------------------------------------------------------------------------- outputs
-def write_outputs(cfg, db) -> dict:
+def _write_m3u(rows, pf: Path) -> int:
     lines = ["#EXTM3U"]
     have = 0
-    rows = db.execute("SELECT * FROM tracks WHERE in_playlist=1 ORDER BY position").fetchall()
-    pf = cfg.paths.playlist_file
     for r in rows:
         if r["file_path"] and Path(r["file_path"]).exists():
             have += 1
             lines += [f"#EXTINF:{int(r['duration_s'])},{r['artists']} - {r['title']}",
                       os.path.relpath(r["file_path"], pf.parent).replace(os.sep, "/")]
     atomic_write(pf, "\n".join(lines) + "\n")
+    return have
+
+
+def write_outputs(cfg, db) -> dict:
+    main_rows = db.execute("SELECT * FROM tracks WHERE in_playlist=1 AND origin='main' ORDER BY position").fetchall()
+    disc_rows = db.execute("SELECT * FROM tracks WHERE in_playlist=1 AND origin='discovery' ORDER BY position").fetchall()
+    have = _write_m3u(main_rows, cfg.paths.playlist_file)
+    if (getattr(cfg, "discovery", None) and cfg.discovery.enabled) or disc_rows:
+        _write_m3u(disc_rows, cfg.discovery.playlist_file)
+    rows = main_rows + disc_rows
     counts = {s: n for s, n in db.execute("SELECT status, COUNT(*) FROM tracks WHERE in_playlist=1 GROUP BY status")}
     lyrics_counts = dict(db.execute(
         "SELECT tl.status, COUNT(*) FROM track_lyrics tl JOIN tracks t ON t.id=tl.track_id WHERE t.in_playlist=1 GROUP BY tl.status"
@@ -1671,6 +1825,15 @@ def _execute_run(cfg, db, args, now: float, run_t0: float) -> int:
     except Exception as e:  # noqa: BLE001
         errors += 1
         log.error("could not read playlist (%s) - continuing with the last known state", e)
+
+    if getattr(cfg, "discovery", None) and cfg.discovery.enabled:
+        try:
+            d_tracks = fetch_listenbrainz_discovery(cfg)
+            n_disc = sync_discovery_tracks(db, d_tracks, now)
+            log.info("[discovery] ListenBrainz (%s): %d new track(s) active (%d fetched)",
+                     cfg.discovery.username, n_disc, len(d_tracks))
+        except Exception as e:  # noqa: BLE001
+            log.warning("[discovery] ListenBrainz fetch failed (%s) - continuing without updating discovery", e)
 
     reconcile(db, now)
     adopt_existing(cfg, db, now)

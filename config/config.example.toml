@@ -14,6 +14,16 @@ playlist_id = "YOUR_PLAYLIST_ID"
 client_id   = "YOUR_SPOTIFY_CLIENT_ID"
 csv_path    = ""
 
+[discovery]
+# Optional: pull ListenBrainz recommendation playlists (zero extra RAM/containers) into /music/Discover.
+# Shares the same single Soulseek login so it never conflicts with your main playlist.
+enabled       = false
+username      = ""                      # e.g. "satyam.chanana"
+playlists     = ["weekly-exploration"]  # weekly-exploration, daily-jams, weekly-jams
+max_tracks    = 30
+# library     = "/music/Discover"
+# playlist_file = "/music/Discover/Discover.m3u8"
+
 [soulseek]
 max_attempts        = 3      # Soulseek tries per track (>= min_gap_hours apart) before the spotdl backup
 min_gap_hours       = 20

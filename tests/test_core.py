@@ -316,5 +316,72 @@ class TestTitleMismatch(unittest.TestCase):
         self.assertIsNone(ms.title_mismatch("Sweet", "", "01"))
 
 
+class TestListenBrainzDiscovery(unittest.TestCase):
+    def test_matches_and_parses_jspf_playlist(self):
+        pl_obj = {
+            "title": "Weekly Exploration for satyam.chanana, week of 2026-12-21",
+            "extension": {
+                "https://listenbrainz.org/doc/jspf#playlist": {
+                    "extension": {"tag": ["weekly-exploration"]}
+                }
+            },
+            "track": [
+                {
+                    "title": "New Song",
+                    "creator": "Cool Band",
+                    "duration": 210000,
+                    "identifier": ["https://musicbrainz.org/recording/11111111-2222-3333-4444-555555555555"],
+                },
+                {"title": "No Duration", "creator": "Skip Me"},
+            ],
+        }
+        self.assertTrue(ms._lb_playlist_matches(pl_obj, {"weekly-exploration"}))
+        self.assertFalse(ms._lb_playlist_matches(pl_obj, {"daily-jams"}))
+        parsed = ms._lb_parse_tracks(pl_obj, max_tracks=10)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["id"], "lb_11111111-2222-3333-4444-555555555555")
+        self.assertAlmostEqual(parsed[0]["duration_s"], 210.0)
+
+    def test_discovery_isolated_from_main_and_dedupes(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUSICSYNC__PATHS__STATE_DIR", None)
+            td = Path(tmp)
+            lib = td / "music" / "Playlist"
+            state = td / "data"
+            lib.mkdir(parents=True)
+            state.mkdir(parents=True)
+            cfg_path = td / "config.toml"
+            cfg_path.write_text(
+                f'[paths]\nlibrary = "{lib.as_posix()}"\nstate_dir = "{state.as_posix()}"\n'
+                '[discovery]\nenabled = true\nusername = "satyam.chanana"\n'
+            )
+            cfg = ms.load_config(str(cfg_path))
+            db = ms.open_db(cfg)
+            now = 1_700_000_000.0
+            ms.sync_tracks(db, [
+                {"id": "SP1", "title": "Already Owned", "artist": "Artist A", "artists": "Artist A", "album": "Alb", "duration_s": 200.0}
+            ], now)
+            n = ms.sync_discovery_tracks(db, [
+                {"id": "lb_dup", "title": "Already Owned", "artist": "Artist A", "artists": "Artist A", "album": "Alb", "duration_s": 200.0},
+                {"id": "lb_new", "title": "Fresh Pick", "artist": "Artist B", "artists": "Artist B", "album": "Discover", "duration_s": 180.0},
+            ], now)
+            self.assertEqual(n, 1)
+            # Re-syncing main must not deactivate discovery.
+            ms.sync_tracks(db, [
+                {"id": "SP1", "title": "Already Owned", "artist": "Artist A", "artists": "Artist A", "album": "Alb", "duration_s": 200.0}
+            ], now)
+            row = db.execute("SELECT * FROM tracks WHERE id='lb_new'").fetchone()
+            self.assertEqual(row["in_playlist"], 1)
+            self.assertEqual(row["origin"], "discovery")
+            # final_path routes discovery tracks to Discover/ instead of Playlist/
+            dest = ms.final_path(cfg, db, row, ".flac")
+            self.assertIn("Discover", dest.parts)
+            # write_outputs writes both Playlist.m3u8 and Discover.m3u8
+            ms.write_outputs(cfg, db)
+            self.assertTrue(cfg.paths.playlist_file.exists())
+            self.assertTrue(cfg.discovery.playlist_file.exists())
+            db.close()
+
+
 if __name__ == "__main__":
     unittest.main()
