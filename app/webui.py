@@ -99,6 +99,14 @@ def get_ui_settings() -> dict:
             "loudness_enabled": bool(CFG.loudness.enabled),
             "hires_upgrade_enabled": bool(CFG.hires_upgrade.enabled),
         },
+        "discovery": {
+            "enabled": bool(CFG.discovery.enabled),
+            "username": str(CFG.discovery.username or ""),
+            "playlists": list(CFG.discovery.playlists or ["weekly-exploration"]),
+            "max_tracks": int(CFG.discovery.max_tracks or 30),
+            "library": str(CFG.discovery.library),
+            "playlist_file": str(CFG.discovery.playlist_file),
+        },
     }
 
 
@@ -172,7 +180,37 @@ def save_ui_settings(body: dict) -> dict:
         "hires_upgrade_enabled": bool(rf.get("hires_upgrade_enabled", cur["features"]["hires_upgrade_enabled"])),
     }
 
-    saved = {"active_playlist_id": active_id, "playlists": playlists, "paths": paths, "features": features}
+    rd = body.get("discovery") if isinstance(body.get("discovery"), dict) else None
+    cur_disc = cur["discovery"]
+    if rd is not None:
+        allowed_pls = {"weekly-exploration", "daily-jams", "weekly-jams"}
+        raw_pls = rd.get("playlists")
+        if isinstance(raw_pls, list):
+            pls = [str(x).lower().strip() for x in raw_pls if str(x).lower().strip() in allowed_pls]
+        else:
+            pls = list(cur_disc["playlists"])
+        if not pls:
+            pls = ["weekly-exploration"]
+        d_user = str(rd.get("username", cur_disc["username"]) or "").strip()[:80]
+        if d_user and not re.match(r"^[A-Za-z0-9._-]+$", d_user):
+            raise ValueError("Invalid ListenBrainz username")
+        d_lib = _safe_music_path(str(rd.get("library") or cur_disc["library"]), music_root)
+        d_pf = _safe_music_path(str(rd.get("playlist_file") or cur_disc["playlist_file"]), music_root)
+        discovery = {
+            "enabled": bool(rd.get("enabled", cur_disc["enabled"])),
+            "username": d_user,
+            "playlists": pls,
+            "max_tracks": max(1, min(100, int(rd.get("max_tracks", cur_disc["max_tracks"])))),
+            "library": d_lib,
+            "playlist_file": d_pf,
+        }
+    else:
+        discovery = cur_disc
+
+    saved = {
+        "active_playlist_id": active_id, "playlists": playlists, "paths": paths,
+        "features": features, "discovery": discovery,
+    }
     ms.atomic_write(_ui_settings_path(), json.dumps(saved, indent=2))
     CFG = ms.load_config(CONFIG_PATH)
     return get_ui_settings()
@@ -319,7 +357,7 @@ def build_state() -> dict:
     cols = ("t.id, t.position, t.title, t.artist, t.album, t.duration_s, t.status, t.slsk_attempts, t.fallback_attempts, "
             "t.upgrade_attempts, t.next_attempt_at, t.last_attempt_at, t.last_reason, t.source, t.codec, t.bitrate_kbps, "
             "t.sample_rate, t.bit_depth, t.duration_delta, t.flags, t.art_state, t.lufs, "
-            "t.hires_attempts, t.hires_done, tl.status AS lyrics_status")
+            "t.hires_attempts, t.hires_done, COALESCE(t.origin, 'main') AS origin, tl.status AS lyrics_status")
     tracks = [dict(r) for r in db.execute(
         f"SELECT {cols} FROM tracks t LEFT JOIN track_lyrics tl ON tl.track_id=t.id "
         "WHERE t.in_playlist=1 ORDER BY t.position"
@@ -352,6 +390,8 @@ def build_state() -> dict:
             "soulseek_configured": bool(CFG.soulseek.username and CFG.soulseek.password),
             "lyrics_enabled": bool(CFG.lyrics.enabled),
             "youtube_enabled": bool(CFG.youtube.enabled),
+            "discovery_enabled": bool(CFG.discovery.enabled),
+            "discovery_username": str(CFG.discovery.username or ""),
         },
     }
 

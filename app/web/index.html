@@ -328,6 +328,7 @@ pre.log{
 
   <nav class="tabs" role="tablist" aria-label="Sections">
     <button role="tab" id="t-tracks" aria-selected="true" aria-controls="p-tracks" data-tab="tracks">Tracks</button>
+    <button role="tab" id="t-discover" aria-selected="false" aria-controls="p-discover" data-tab="discover">Discover</button>
     <button role="tab" id="t-playlists" aria-selected="false" aria-controls="p-playlists" data-tab="playlists">Playlists</button>
     <button role="tab" id="t-inbox" aria-selected="false" aria-controls="p-inbox" data-tab="inbox">Upload</button>
     <button role="tab" id="t-log" aria-selected="false" aria-controls="p-log" data-tab="log">Activity</button>
@@ -356,6 +357,52 @@ pre.log{
     </div>
     <div id="empty" class="empty" hidden></div>
     <div class="more"><button class="btn" id="showall" type="button" hidden></button></div>
+  </section>
+
+  <section id="p-discover" role="tabpanel" aria-labelledby="t-discover" hidden>
+    <div class="section">
+      <h2>ListenBrainz discovery</h2>
+      <p id="lb-status-line">Pulls created-for recommendation playlists (from your ListenBrainz listening history) into a separate folder under <code>/music</code> using the same single Soulseek login. Tracks already in your main Spotify playlist are skipped.</p>
+      <div class="toggle-list">
+        <label class="toggle-row"><span>Enable ListenBrainz discovery</span><input type="checkbox" id="lb-enabled"></label>
+      </div>
+      <div class="grid2" style="margin-top:16px">
+        <div class="field"><label for="lb-user">ListenBrainz username</label><input id="lb-user" class="input" placeholder="satyam.chanana"></div>
+        <div class="field"><label for="lb-max">Max tracks per run (1–100)</label><input id="lb-max" class="input" type="number" min="1" max="100" value="30"></div>
+        <div class="field"><label for="lb-lib">Save folder (under /music)</label><input id="lb-lib" class="input" placeholder="/music/Discover"></div>
+        <div class="field"><label for="lb-m3u">Playlist .m3u8 file</label><input id="lb-m3u" class="input" placeholder="/music/Discover/Discover.m3u8"></div>
+      </div>
+      <div class="toggle-list" style="margin-top:12px">
+        <label class="toggle-row"><span>Weekly Exploration (new tracks outside your library)</span><input type="checkbox" id="lb-pl-we"></label>
+        <label class="toggle-row"><span>Daily Jams (mix of favourites and similar tracks)</span><input type="checkbox" id="lb-pl-dj"></label>
+        <label class="toggle-row"><span>Weekly Jams (familiar favourites)</span><input type="checkbox" id="lb-pl-wj"></label>
+      </div>
+      <div class="actions">
+        <button class="btn primary" id="lb-save-btn" type="button">Save discovery settings</button>
+        <a class="btn" id="lb-profile-link" href="https://listenbrainz.org" target="_blank" rel="noopener noreferrer" hidden>Open ListenBrainz profile</a>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>Active discovery tracks</h2>
+      <p id="lb-summary">No discovery tracks synced yet.</p>
+      <div class="table-wrap">
+        <table class="ledger" aria-label="ListenBrainz discovery tracks">
+          <thead>
+            <tr>
+              <th class="col-pos">#</th>
+              <th class="col-track">Track</th>
+              <th class="col-album">Album</th>
+              <th class="col-fmt">Format</th>
+              <th class="col-src">Source</th>
+              <th class="col-status">Status</th>
+            </tr>
+          </thead>
+          <tbody id="lb-rows"></tbody>
+        </table>
+      </div>
+      <div id="lb-empty" class="empty" hidden>Enable discovery, save your username, and run a sync. ListenBrainz generates Weekly Exploration every Monday once it imports your listening history.</div>
+    </div>
   </section>
 
   <section id="p-playlists" role="tabpanel" aria-labelledby="t-playlists" hidden>
@@ -446,6 +493,7 @@ const FILTERS = [
   ['wait', 'Searching', t => kind(t) === 'wait'],
   ['gone', 'Needs help', t => kind(t) === 'gone'],
   ['lyrics', 'Synced lyrics', t => t.lyrics_status === 'VERIFIED'],
+  ['discover', 'Discover', t => t.origin === 'discovery'],
   ['check', 'Worth a look', worth],
 ];
 const LABEL = {lossless: 'Lossless', lossy: 'Lossy', wait: 'Searching', gone: 'Needs help'};
@@ -471,6 +519,7 @@ function plain(r) {
   }
   if (/No search results|NO_RESULT/.test(r)) return 'No matching lossless file is currently shared on Soulseek.';
   if ((m = r.match(/different version \((.+)\)/))) return `Only a ${m[1]} version was found, so it was skipped.`;
+  if ((m = r.match(/title mismatch \((.+)\)/))) return `Title did not match Spotify (${m[1]}), so it was rejected.`;
   if ((m = r.match(/duration (.+)/))) return `Duration did not match Spotify (${m[1]}).`;
   if (/not FLAC|not a valid FLAC|unreadable/.test(r)) return 'The file was not a valid FLAC.';
   if (/decode error/.test(r)) return 'The file failed decoding and may be damaged or truncated.';
@@ -642,6 +691,41 @@ function render() {
   empty.textContent = T.length ? 'No tracks match the current filter.' : 'No tracks loaded yet.';
   const sa = $('#showall'); sa.hidden = showAll || list.length <= LIMIT; sa.textContent = `Show all ${list.length} tracks`;
   const ra = $('#retryall'); ra.hidden = !goneN; ra.textContent = `Search again for all ${goneN}`;
+  if (tab === 'discover') renderDiscover();
+}
+
+function renderDiscover() {
+  if (CFG_UI && CFG_UI.discovery) {
+    const d = CFG_UI.discovery;
+    $('#lb-enabled').checked = !!d.enabled;
+    $('#lb-user').value = d.username || '';
+    $('#lb-max').value = d.max_tracks || 30;
+    $('#lb-lib').value = d.library || '/music/Discover';
+    $('#lb-m3u').value = d.playlist_file || '/music/Discover/Discover.m3u8';
+    const pls = new Set(d.playlists || ['weekly-exploration']);
+    $('#lb-pl-we').checked = pls.has('weekly-exploration');
+    $('#lb-pl-dj').checked = pls.has('daily-jams');
+    $('#lb-pl-wj').checked = pls.has('weekly-jams');
+    const link = $('#lb-profile-link');
+    if (d.username) {
+      link.href = `https://listenbrainz.org/user/${encodeURIComponent(d.username)}/`;
+      link.hidden = false;
+    } else {
+      link.hidden = true;
+    }
+  }
+  const dt = S ? (S.tracks || []).filter(t => t.origin === 'discovery') : [];
+  const inLib = dt.filter(t => kind(t) === 'lossless' || kind(t) === 'lossy').length;
+  const flac = dt.filter(t => kind(t) === 'lossless').length;
+  const st = S && S.setup || {};
+  $('#lb-status-line').textContent = st.discovery_enabled && st.discovery_username
+    ? `Active for ListenBrainz user ${st.discovery_username}. Files are saved under /music/Discover separately from your main playlist.`
+    : 'Pulls created-for recommendation playlists (from your ListenBrainz listening history) into a separate folder under /music using the same single Soulseek login. Tracks already in your main Spotify playlist are skipped.';
+  $('#lb-summary').textContent = dt.length
+    ? `${inLib} of ${dt.length} discovery tracks are in your library (${flac} lossless).`
+    : 'No discovery tracks synced yet.';
+  $('#lb-rows').innerHTML = dt.map(rowHTML).join('');
+  $('#lb-empty').hidden = dt.length > 0;
 }
 
 function renderPlaylists() {
@@ -679,8 +763,8 @@ async function api(path, opts = {}) {
   return r;
 }
 async function loadSettings() {
-  try { CFG_UI = await (await api('/api/settings')).json(); renderPlaylists(); }
-  catch (e) { toast('Could not load playlist settings: ' + e.message); }
+  try { CFG_UI = await (await api('/api/settings')).json(); renderPlaylists(); renderDiscover(); }
+  catch (e) { toast('Could not load settings: ' + e.message); }
 }
 async function load() {
   clearTimeout(timer);
@@ -725,8 +809,8 @@ function setTab(name) {
     b.setAttribute('aria-selected', String(on));
     b.tabIndex = on ? 0 : -1;
   }
-  for (const k of ['tracks', 'playlists', 'inbox', 'log']) $('#p-' + k).hidden = k !== name;
-  if (name === 'playlists') loadSettings();
+  for (const k of ['tracks', 'discover', 'playlists', 'inbox', 'log']) $('#p-' + k).hidden = k !== name;
+  if (name === 'playlists' || name === 'discover') loadSettings();
   if (name === 'inbox') loadInbox();
   if (name === 'log') loadLog();
 }
@@ -842,6 +926,25 @@ document.addEventListener('click', async e => {
     } catch (err) { toast(err.message); }
   } else if (t.id === 'hr-reset-btn') {
     try { const r = await (await api('/api/hires-reset', {method: 'POST', body: '{}'})).json(); toast(`Re-opened ${r.reopened} 16-bit track(s) for 24-bit checks.`); load(); } catch (err) { toast(err.message); }
+  } else if (t.id === 'lb-save-btn') {
+    try {
+      const playlists = [];
+      if ($('#lb-pl-we').checked) playlists.push('weekly-exploration');
+      if ($('#lb-pl-dj').checked) playlists.push('daily-jams');
+      if ($('#lb-pl-wj').checked) playlists.push('weekly-jams');
+      if (!playlists.length) { toast('Select at least one ListenBrainz playlist.'); return; }
+      const body = {discovery: {
+        enabled: $('#lb-enabled').checked,
+        username: $('#lb-user').value.trim(),
+        playlists,
+        max_tracks: Number($('#lb-max').value) || 30,
+        library: $('#lb-lib').value.trim() || '/music/Discover',
+        playlist_file: $('#lb-m3u').value.trim() || '/music/Discover/Discover.m3u8',
+      }};
+      CFG_UI = await (await api('/api/settings', {method: 'POST', body: JSON.stringify(body)})).json();
+      renderDiscover(); lastKey = ''; load();
+      toast('Saved ListenBrainz discovery settings.');
+    } catch (err) { toast(err.message); }
   } else if (t.id === 'showall') { showAll = true; render(); }
   else if (t.id === 'logrefresh') loadLog();
 });

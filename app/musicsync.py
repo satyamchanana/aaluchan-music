@@ -228,6 +228,23 @@ def _apply_ui_settings(merged: dict) -> None:
                 merged["soulseek"]["max_attempts"] = max(0, min(10, int(f["soulseek_max_attempts"])))
             except (TypeError, ValueError):
                 pass
+    disc = data.get("discovery") or {}
+    if isinstance(disc, dict) and "discovery" in merged:
+        if "enabled" in disc:
+            merged["discovery"]["enabled"] = bool(disc["enabled"])
+        if "username" in disc:
+            merged["discovery"]["username"] = str(disc["username"] or "").strip()
+        if isinstance(disc.get("playlists"), list) and disc["playlists"]:
+            merged["discovery"]["playlists"] = [str(x).lower().strip() for x in disc["playlists"] if str(x).strip()]
+        if "max_tracks" in disc:
+            try:
+                merged["discovery"]["max_tracks"] = max(1, min(100, int(disc["max_tracks"])))
+            except (TypeError, ValueError):
+                pass
+        for k in ("library", "playlist_file"):
+            v = str(disc.get(k) or "").strip()
+            if v:
+                merged["discovery"][k] = v
 
 
 def load_config(path: str) -> SimpleNamespace:

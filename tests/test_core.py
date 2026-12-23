@@ -382,6 +382,43 @@ class TestListenBrainzDiscovery(unittest.TestCase):
             self.assertTrue(cfg.discovery.playlist_file.exists())
             db.close()
 
+    def test_webui_saves_discovery_settings_and_blocks_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUSICSYNC__PATHS__STATE_DIR", None)
+            td = Path(tmp)
+            music = td / "music"
+            lib = music / "Playlist"
+            state = td / "data"
+            lib.mkdir(parents=True)
+            state.mkdir(parents=True)
+            root = Path("/music") if Path("/music").exists() else music
+            cfg_path = td / "config.toml"
+            cfg_path.write_text(f'[paths]\nlibrary = "{(root / "Playlist").as_posix()}"\nstate_dir = "{state.as_posix()}"\n')
+            orig_cfg, orig_path = webui.CFG, webui.CONFIG_PATH
+            try:
+                webui.CONFIG_PATH = str(cfg_path)
+                webui.CFG = ms.load_config(str(cfg_path))
+                out = webui.save_ui_settings({"discovery": {
+                    "enabled": True,
+                    "username": "satyam.chanana",
+                    "playlists": ["weekly-exploration", "daily-jams", "bogus"],
+                    "max_tracks": 25,
+                    "library": str(root / "Discover"),
+                    "playlist_file": str(root / "Discover" / "Discover.m3u8"),
+                }})
+                self.assertTrue(out["discovery"]["enabled"])
+                self.assertEqual(out["discovery"]["username"], "satyam.chanana")
+                self.assertEqual(out["discovery"]["playlists"], ["weekly-exploration", "daily-jams"])
+                self.assertEqual(out["discovery"]["max_tracks"], 25)
+                # Confirm reload picks up UI overrides in musicsync.load_config
+                reloaded = ms.load_config(str(cfg_path))
+                self.assertTrue(reloaded.discovery.enabled)
+                self.assertEqual(reloaded.discovery.username, "satyam.chanana")
+                with self.assertRaises(ValueError):
+                    webui.save_ui_settings({"discovery": {"library": str(td / "outside")}})
+            finally:
+                webui.CFG, webui.CONFIG_PATH = orig_cfg, orig_path
+
 
 if __name__ == "__main__":
     unittest.main()
