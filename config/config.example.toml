@@ -1,83 +1,29 @@
-# Copy to config/config.toml. Paths here are INSIDE the container (your music root is mounted at /music).
-# Secrets (Soulseek login, Spotify client secret, web password) come from .env, not from this file.
+# Optional. Copy to config/config.toml. Most people only need .env.
+# Paths here are INSIDE the container (your music root is mounted at /music).
+# Every setting and its default: docs/configuration.md
+# Remember: environment variables from .env override this file, and settings saved in the dashboard override both.
 
 [paths]
-library       = "/music/Playlist_Knight"
-playlist_file = "/music/Playlist_Knight/Knight.m3u8"
-# lyrics_script = "/app/extras/fetch_lyrics_pro.py"      # see the commented volume in docker-compose.yml
-
-[source]
-# "spotify": your own Spotify dev app (owner needs Premium), playlist you own/collaborate on.
-# "csv":     an Exportify export at csv_path (re-export by hand when the playlist changes).
-type        = "spotify"
-playlist_id = "YOUR_PLAYLIST_ID"
-client_id   = "YOUR_SPOTIFY_CLIENT_ID"
-csv_path    = ""
-
-[discovery]
-# Optional: pull ListenBrainz recommendation playlists (zero extra RAM/containers) into /music/Discover.
-# Shares the same single Soulseek login so it never conflicts with your main playlist.
-enabled       = false
-username      = ""                      # e.g. "satyam.chanana"
-playlists     = ["weekly-exploration"]  # weekly-exploration, daily-jams, weekly-jams
-max_tracks    = 30
-# library     = "/music/Discover"
-# playlist_file = "/music/Discover/Discover.m3u8"
+library       = "/music/Playlist"
+playlist_file = "/music/Playlist/Playlist.m3u8"
 
 [soulseek]
-max_attempts        = 3      # Soulseek tries per track (>= min_gap_hours apart) before the spotdl backup
-min_gap_hours       = 20
-max_tracks_per_run  = 1000
-run_timeout_minutes = 600
-concurrent_jobs     = 2
-concurrent_searches = 1
-search_timeout_ms   = 20000  # 5s default cuts off peers before they reply
-use_daemon          = true   # persistent sockseek daemon during each batch
-daemon_port         = 5030
-extra_args          = ["--remove-ft"]
+max_attempts  = 3        # Soulseek tries per track before switching to periodic upgrade checks
+min_gap_hours = 20       # minimum hours between two tries on the same track
 
 [fallback]
-enabled             = true
-format              = "m4a"
-after_slsk_attempts = 1      # source from spotdl/YouTube after 1st Soulseek miss (Soulseek still checks 3 times total)
-max_attempts        = 5
-
-[youtube]
-enabled    = true            # duration-verified yt-dlp recovery after spotdl attempts are exhausted
-format     = "m4a"
-max_diff_s = 8.0
-
-[upgrade]
-enabled      = true         # lossy backup copies keep looking for a FLAC
-every_days   = 14
-
-[hires_upgrade]
-enabled          = false    # opt-in: check existing 16-bit FLACs for 24-bit upgrades (originals backed up to _replaced/ for 30d)
-target_bit_depth = 24
-max_attempts     = 3        # take off the list after 3 runs if no higher copy is found
-every_days       = 7
-max_per_run      = 40
-backup_days      = 30
-
-[verify]
-length_tol        = 3
-suspect_delta     = 1.5
-transcode_check   = "warn"  # off | warn | reject
-
-[art]
-enabled              = true
-musicbrainz_fallback = true # fall back to MusicBrainz + Cover Art Archive if Spotify cover is missing
-
-[loudness]
-enabled     = true          # ReplayGain tags
-max_per_run = 1000
-
-[lyrics]
-enabled     = true          # built-in LRCLIB synced .lrc fetcher & validator
-max_per_run = 1000
-throttle_s  = 0.5
+after_slsk_attempts = 1  # grab a spotdl/YouTube copy right after the 1st Soulseek miss
 
 [schedule]
-time           = "03:30"    # container TZ
-jitter_minutes = 10
-catch_up_hours = 26         # if the last sync is older than this at start-up, run one soon after boot
+time = "03:30"           # nightly sync, in the container's TZ
+
+# CSV instead of the Spotify API (also set SOURCE_TYPE=csv in .env):
+# [source]
+# csv_path = "/config/playlist.csv"
+
+# Optional ListenBrainz discovery (saves into /music/Discover, shares the same Soulseek login):
+# [discovery]
+# enabled    = true
+# username   = "your-listenbrainz-username"
+# playlists  = ["weekly-exploration"]
+# max_tracks = 30

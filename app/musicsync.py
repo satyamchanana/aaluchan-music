@@ -463,9 +463,11 @@ def _spotify_get(url: str, token: str) -> dict:
                 continue
             if e.code == 403:
                 raise SpotifyError(
-                    "Spotify returned 403. Since Feb 2026 the app owner needs an active Premium subscription, and "
-                    "playlist items are only readable for playlists you OWN or collaborate on (and the token needs "
-                    "playlist-read-private). Re-run spotify-auth, or switch [source].type to 'csv'.") from e
+                    "Spotify returned 403. Check that (1) the Spotify app's owner has an active Premium subscription "
+                    "(required for the Personal tier), (2) this playlist is accessible to the account you logged in "
+                    "with, and (3) you authorised playlist-read-private (re-run spotify-auth). Spotify changed these "
+                    "rules several times in 2026; the latest is in its Web API changelog. No Premium? Set "
+                    "SOURCE_TYPE=csv and use an Exportify export.") from e
             if e.code in (500, 502, 503, 504):
                 time.sleep(2 * (attempt + 1))
                 continue
