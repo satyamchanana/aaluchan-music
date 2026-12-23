@@ -5,6 +5,7 @@ All notable changes. Dates are `YYYY-MM-DD`. Consider tagging releases (`v0.1.0`
 ## [Unreleased]
 
 ### Added
+- **Discover** tab in the web dashboard to configure ListenBrainz discovery (username, playlists, track cap, `/music`-confined paths) and inspect discovered tracks live.
 - Opt-in ListenBrainz discovery (`[discovery]`): fetches created-for playlists (e.g. `weekly-exploration`) via ListenBrainz's public JSPF API into `/music/Discover/` and `Discover.m3u8`, deduplicating against the main playlist and sharing the single Soulseek login.
 - Unicode-safe `title_mismatch()` check in `verify_file()` to reject mislabeled wrong tracks (checks embedded `title` tag when present, falls back to file stem).
 - `docs/configuration.md`, generated from `app/musicsync.py` defaults by `tools/gen_config_docs.py`, and `tests/test_docs.py` to fail if a setting is undocumented or stale.
